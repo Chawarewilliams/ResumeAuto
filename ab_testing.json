@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "splitRatio": 50,
+  "autoPromoteWinner": true,
+  "minSampleSize": 20,
+  "confidenceThreshold": 5,
+  "winner": null,
+  "winnerDeclaredAt": null,
+  "variantA": {
+    "name": "Variant A (Direct / Credentials)",
+    "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner",
+    "sent": 0,
+    "opened": 0,
+    "replied": 0
+  },
+  "variantB": {
+    "name": "Variant B (Curiosity / Conversational)",
+    "subject": "Quick question regarding {company} engineering — Milin Chaware",
+    "sent": 0,
+    "opened": 0,
+    "replied": 0
+  }
+}

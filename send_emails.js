@@ -57,6 +57,25 @@ const {
   isDisposableEmailDomain,
   normalizeEmail,
 } = require("./engine/safetyEngine");
+const {
+  loadABTestConfig,
+  saveABTestConfig,
+  getNextVariant,
+  recordABSend,
+  recordABOpen,
+  recordABReply,
+  resetABStats,
+  getABAnalyticsSummary,
+  generateSubjectSuggestions,
+} = require("./engine/abTesting");
+const {
+  loadDripConfig,
+  saveDripConfig,
+  getStepConfig,
+  calculateNextFollowupDate,
+  formatDripEmail,
+  getUpcomingDripQueue,
+} = require("./engine/dripEngine");
 
 // ─── IMAP RESILIENCE PATCH (prevents unhandled fetchCache crash) ──
 try {
@@ -923,75 +942,114 @@ function generateCampaignSummaryCsv() {
 
 // ─── AUTOMATED DRIP SEQUENCES ─────────────────────────────────
 async function processDripFollowups() {
+  const dripConfig = loadDripConfig();
+  if (!dripConfig.enabled) return { processed: 0, totalEligible: 0 };
+
   const today = new Date().toISOString().split("T")[0];
+  const cand = getCandidateProfile();
   let sentCount = 0;
 
   // Filter jobs eligible for follow up
   const eligibleJobs = JOBS.filter(j => 
     (j.status === "sent" || j.status === "viewed") &&
     !j.sequenceStopped &&
-    (j.sequenceStep || 1) < 3 &&
+    !isSuppressed(j.email) &&
+    (j.sequenceStep || 1) < (dripConfig.maxSteps || 4) &&
     j.nextFollowupDue &&
     j.nextFollowupDue <= today
   );
 
   if (!eligibleJobs.length) return { processed: 0, totalEligible: 0 };
 
-  const transporter = createTransporter(CONFIG.accounts[0]);
+  const transporter = createTransporter(CONFIG.accounts[state.accountIndex || 0] || CONFIG.accounts[0]);
   for (const job of eligibleJobs) {
     try {
       const curStep = job.sequenceStep || 1;
-      let text = "";
-      let html = "";
-      let nextStep = curStep + 1;
-
-      if (curStep === 1) {
-        // Step 2: Friendly Bump
-        text = `Hi,\n\nJust wanted to quickly follow up on my note from earlier regarding Python backend opportunities at ${job.company}.\n\nI'm currently between roles and available to join immediately, so I wanted to re-share in case my initial email got buried.\n\nBest regards,\nMilin Chaware\n7620369988 | milinchaware@gmail.com`;
-        html = `<div style="font-family: Arial, sans-serif; font-size: 14px; line-height: 1.6; color: #1f2937; max-width: 600px;">
-          <p>Hi,</p>
-          <p>Just wanted to quickly follow up on my note from earlier regarding Python backend opportunities at <strong>${job.company}</strong>.</p>
-          <p>I'm currently between roles and available to join immediately, so I wanted to re-share in case my initial email got buried.</p>
-          <p>Best regards,<br><strong>Milin Chaware</strong><br>7620369988 | <a href="mailto:milinchaware@gmail.com" style="color:#2563eb">milinchaware@gmail.com</a></p>
-        </div>`;
-        job.nextFollowupDue = new Date(Date.now() + (CONFIG.dripDay2 || 4) * 86400000).toISOString().split("T")[0];
-      } else {
-        // Step 3: Final Closing Note
-        text = `Hi,\n\nFollowing up one last time regarding Python backend roles at ${job.company}.\n\nIf the timing isn't right at the moment, no problem at all — please feel free to keep my details on file for any future openings.\n\nThanks again for your time!\n\nBest regards,\nMilin Chaware\n7620369988 | milinchaware@gmail.com`;
-        html = `<div style="font-family: Arial, sans-serif; font-size: 14px; line-height: 1.6; color: #1f2937; max-width: 600px;">
-          <p>Hi,</p>
-          <p>Following up one last time regarding Python backend roles at <strong>${job.company}</strong>.</p>
-          <p>If the timing isn't right at the moment, no problem at all — please feel free to keep my details on file for any future openings.</p>
-          <p>Thanks again for your time!</p>
-          <p>Best regards,<br><strong>Milin Chaware</strong><br>7620369988 | <a href="mailto:milinchaware@gmail.com" style="color:#2563eb">milinchaware@gmail.com</a></p>
-        </div>`;
+      const nextStep = curStep + 1;
+      const stepConfig = getStepConfig(nextStep);
+      if (!stepConfig) {
         job.sequenceStopped = true;
+        continue;
       }
 
+      const formatted = formatDripEmail(stepConfig, job, cand);
       const mailOpts = {
-        from: CONFIG.accounts[0].gmailAddress,
+        from: CONFIG.accounts[state.accountIndex || 0]?.gmailAddress || CONFIG.accounts[0].gmailAddress,
         to: job.email,
-        subject: `Re: Following up — Python Developer Application`,
-        text,
-        html,
+        subject: formatted.subject,
+        text: formatted.text,
       };
+      if (formatted.html) mailOpts.html = formatted.html;
       if (job.messageId) {
         mailOpts.inReplyTo = job.messageId;
         mailOpts.references = [job.messageId];
       }
+      const attachments = getMailAttachment();
+      if (attachments) mailOpts.attachments = attachments;
 
       await transporter.sendMail(mailOpts);
       job.sequenceStep = nextStep;
       job.lastFollowupSent = today;
       job.notes = (job.notes ? job.notes + " | " : "") + `Follow-up Step ${nextStep} sent on ${today}`;
+      
+      const subsequentStep = getStepConfig(nextStep + 1);
+      if (subsequentStep) {
+        job.nextFollowupDue = calculateNextFollowupDate(subsequentStep.delayDays || 4);
+      } else {
+        job.sequenceStopped = true;
+      }
+
       sentCount++;
-      addLog(`📩  Follow-up (Step ${nextStep}) sent to ${job.email} (${job.company}) in-thread!`, "success");
+      addLog(`📩  Follow-up (${stepConfig.name}) sent to ${job.email} (${job.company}) in-thread!`, "success");
+      await sleep(1000); // rate jitter
     } catch(err) {
       addLog(`❌  Follow-up failed for ${job.email}: ${err.message}`, "error");
     }
   }
   saveJobs();
   return { processed: sentCount, totalEligible: eligibleJobs.length };
+}
+
+async function sendSingleDripFollowup(jobId) {
+  const job = JOBS.find(j => j.id === jobId || j.email === jobId);
+  if (!job) throw new Error("Lead / Job record not found");
+  const cand = getCandidateProfile();
+  const curStep = job.sequenceStep || 1;
+  const nextStep = curStep + 1;
+  const stepConfig = getStepConfig(nextStep);
+  if (!stepConfig) throw new Error(`Sequence already completed for ${job.email}`);
+
+  const formatted = formatDripEmail(stepConfig, job, cand);
+  const transporter = createTransporter(CONFIG.accounts[state.accountIndex || 0] || CONFIG.accounts[0]);
+  const mailOpts = {
+    from: CONFIG.accounts[state.accountIndex || 0]?.gmailAddress || CONFIG.accounts[0].gmailAddress,
+    to: job.email,
+    subject: formatted.subject,
+    text: formatted.text,
+  };
+  if (formatted.html) mailOpts.html = formatted.html;
+  if (job.messageId) {
+    mailOpts.inReplyTo = job.messageId;
+    mailOpts.references = [job.messageId];
+  }
+  const attachments = getMailAttachment();
+  if (attachments) mailOpts.attachments = attachments;
+
+  await transporter.sendMail(mailOpts);
+  job.sequenceStep = nextStep;
+  const today = new Date().toISOString().split("T")[0];
+  job.lastFollowupSent = today;
+  job.notes = (job.notes ? job.notes + " | " : "") + `Follow-up Step ${nextStep} sent on ${today}`;
+
+  const subsequentStep = getStepConfig(nextStep + 1);
+  if (subsequentStep) {
+    job.nextFollowupDue = calculateNextFollowupDate(subsequentStep.delayDays || 4);
+  } else {
+    job.sequenceStopped = true;
+  }
+  saveJobs();
+  addLog(`⚡ [Manual Drip] Triggered ${stepConfig.name} for ${job.email} (${job.company})!`, "success");
+  return { ok: true, job, step: nextStep, stepName: stepConfig.name };
 }
 
 
@@ -1848,16 +1906,21 @@ async function sendOne(transporter, to, company, context = "", jobId = null, att
     return { success: false, error: safety.reason, status: safety.status, permanent: true };
   }
 
-  // v7.0: A/B Testing Slot Selection
-  const abSlot = _currentABSlot;
+  // v7.0 & v9.0: Persistent A/B Testing Slot Selection with Auto-Winner Engine
+  const abConfig = loadABTestConfig();
+  const abSlot = getNextVariant();
+  recordABSend(abSlot);
   trackABSend(abSlot);
 
-  // Use AI subject rotation or Slot B subject when available
-  const useAiRotation = CONFIG.aiSubjectRotation !== false;
   let subject = "";
-  if (abSlot === "B" && TEMPLATE.subjectB) {
-    subject = formatCompanyPlaceholders(TEMPLATE.subjectB, company, "");
-  } else {
+  if (abConfig.enabled) {
+    const selectedVariant = abSlot === "B" ? abConfig.variantB : abConfig.variantA;
+    if (selectedVariant && selectedVariant.subject) {
+      subject = formatCompanyPlaceholders(selectedVariant.subject, company, "");
+    }
+  }
+  if (!subject) {
+    const useAiRotation = CONFIG.aiSubjectRotation !== false;
     subject = useAiRotation ? getNextAiSubject(company) : getSubject(company);
   }
 
@@ -1897,7 +1960,7 @@ async function sendOne(transporter, to, company, context = "", jobId = null, att
   if (attachments) mailOptions.attachments = attachments;
   try {
     const info = await transporter.sendMail(mailOptions);
-    return { success: true, messageId: info.messageId, personalization, abSlot };
+    return { success: true, messageId: info.messageId, personalization, abSlot, subject };
   } catch (err) {
     const errMsg = err.message || "";
     // Smart Rate Limit Guard: only trigger on genuine rate limit or quota errors
@@ -2240,6 +2303,7 @@ async function sendEmails() {
             status: "sent",
             abSlot: result.abSlot || existingJob.abSlot || "A",
             messageId: result.messageId || existingJob.messageId || "",
+            subject: result.subject || existingJob.subject || "Python Developer Outreach",
             sequenceStep: 1,
             nextFollowupDue: nextDue,
             sequenceStopped: false,
@@ -2255,6 +2319,7 @@ async function sendEmails() {
             status: "sent",
             abSlot: result.abSlot || "A",
             messageId: result.messageId || "",
+            subject: result.subject || "Python Developer Outreach",
             sequenceStep: 1,
             nextFollowupDue: nextDue,
             sequenceStopped: false,
@@ -3516,8 +3581,9 @@ function startDashboard() {
       job.opened = true;
       job.openedCount = (job.openedCount || 0) + 1;
       job.lastOpenedAt = new Date().toISOString();
-      if (!wasOpened && job.abSlot && _abTracker[job.abSlot]) {
-        _abTracker[job.abSlot].opened++;
+      if (!wasOpened && job.abSlot) {
+        if (_abTracker[job.abSlot]) _abTracker[job.abSlot].opened++;
+        recordABOpen(job.abSlot);
       }
       if (job.status === "sent") {
         job.status = "viewed";
@@ -3903,9 +3969,153 @@ function startDashboard() {
     if (status === "replied" || status === "interview" || status === "rejected") {
       job.sequenceStopped = true;
     }
+    if (prevStatus !== "replied" && status === "replied" && job.abSlot) {
+      recordABReply(job.abSlot);
+    }
     saveJobs();
     addLog(`🎯  Job ${job.company} moved from ${prevStatus} ➔ ${status}`, "info");
     res.json({ ok: true, job });
+  });
+
+  // ─── A/B TESTING ENGINE REST API ───
+  app.get("/api/ab-test", (req, res) => {
+    try {
+      const summary = getABAnalyticsSummary();
+      res.json({ ok: true, ...summary });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/ab-test", (req, res) => {
+    try {
+      const updated = saveABTestConfig(req.body);
+      addLog(`🧪 A/B Testing config updated (Enabled: ${updated.enabled}, Split: ${updated.splitRatio}%)`, "info");
+      res.json({ ok: true, config: updated });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/ab-test/reset", (req, res) => {
+    try {
+      const reset = resetABStats();
+      addLog("🔄 A/B Testing statistics reset", "info");
+      res.json({ ok: true, config: reset });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get("/api/ab-test/suggestions", (req, res) => {
+    try {
+      const { role, company, style } = req.query;
+      const suggestions = generateSubjectSuggestions(role, company, style);
+      res.json({ ok: true, suggestions });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/ab-test/promote-winner", (req, res) => {
+    try {
+      const { variantKey } = req.body || {};
+      const cfg = loadABTestConfig();
+      let winnerKey = variantKey;
+      if (!winnerKey) {
+        const evalResult = evaluateWinner();
+        winnerKey = evalResult.winner;
+      }
+      if (!winnerKey || !cfg[`variant${winnerKey}`]) {
+        return res.status(400).json({ error: "No clear winner or invalid variant specified." });
+      }
+      const winningSubject = cfg[`variant${winnerKey}`].subject;
+      if (winningSubject) {
+        CONFIG.subject = winningSubject;
+        saveSettings({ subject: winningSubject });
+        TEMPLATE.subject = winningSubject;
+        try { fs.writeFileSync(TEMPLATE_FILE, JSON.stringify(TEMPLATE, null, 2), "utf8"); } catch(_) {}
+      }
+      cfg.autoPromoteWinner = false;
+      cfg.winner = winnerKey;
+      saveABTestConfig(cfg);
+      addLog(`🏆 Variant ${winnerKey} promoted as Primary Template Subject: "${winningSubject}"`, "success");
+      res.json({ ok: true, winner: winnerKey, subject: winningSubject });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ─── MULTI-TOUCH DRIP SEQUENCE API ───
+  app.get("/api/drip/config", (req, res) => {
+    try {
+      const cfg = loadDripConfig();
+      res.json({ ok: true, config: cfg });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/drip/config", (req, res) => {
+    try {
+      const cfg = saveDripConfig(req.body);
+      addLog("💧 Drip Sequence Configuration updated", "info");
+      res.json({ ok: true, config: cfg });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get("/api/drip/queue", (req, res) => {
+    try {
+      const result = getUpcomingDripQueue(JOBS);
+      const queueList = (result && result.queue) ? result.queue : [];
+      res.json({
+        ok: true,
+        enabled: result ? result.enabled : true,
+        totalScheduled: result ? result.totalScheduled : queueList.length,
+        dueNowCount: result ? result.dueNowCount : 0,
+        queue: queueList,
+        count: queueList.length,
+      });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/drip/trigger-now", async (req, res) => {
+    try {
+      const result = await processDripFollowups();
+      res.json({ ok: true, ...result });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/drip/send-single", async (req, res) => {
+    try {
+      const { id } = req.body;
+      if (!id) return res.status(400).json({ error: "Job ID required" });
+      const result = await sendSingleDripFollowup(id);
+      res.json(result);
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/drip/stop-lead", (req, res) => {
+    try {
+      const { id, stopped } = req.body;
+      if (!id) return res.status(400).json({ error: "Job ID required" });
+      const job = JOBS.find(j => j.id === id || j.email === id);
+      if (!job) return res.status(404).json({ error: "Lead not found" });
+      job.sequenceStopped = stopped !== undefined ? Boolean(stopped) : !job.sequenceStopped;
+      saveJobs();
+      addLog(`🛑 Follow-up sequence ${job.sequenceStopped ? "PAUSED" : "RESUMED"} for ${job.email}`, "warn");
+      res.json({ ok: true, job });
+    } catch(e) {
+      res.status(500).json({ error: e.message });
+    }
   });
 
   app.post("/api/telegram/test", async (req, res) => {
@@ -7148,6 +7358,110 @@ html, body {
       </div>
     </div>
 
+    <!-- ══════════ v9.0: LIVE A/B TESTING & SMART DRIP PIPELINE ══════════ -->
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px;margin-bottom:16px">
+      <!-- 1. Live A/B Testing Scorecard Card -->
+      <div class="card card-3d" id="dash-ab-card" style="margin-bottom:0;background:linear-gradient(135deg,rgba(168,85,247,0.06) 0%,rgba(99,102,241,0.04) 100%);border:1px solid rgba(168,85,247,0.3);padding:16px 18px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span style="font-size:18px">🧪</span>
+              <h3 style="margin:0;font-size:14px;font-weight:800;color:var(--text)">Live A/B Split Test Scorecard</h3>
+              <span class="badge" id="dash-ab-status-badge" style="background:rgba(168,85,247,0.2);color:#c084fc;font-size:9px;font-weight:800">50/50 SPLIT</span>
+            </div>
+            <div style="font-size:11px;color:var(--text-dim);margin-top:2px">Real-time open &amp; reply tracking with auto-winner detection</div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="btn btn-g" id="dash-ab-promote-btn" onclick="promoteABWinnerUI()" style="font-size:11px;padding:4px 10px;font-weight:700" title="Promote the winning subject as primary template">🏆 Promote Winner</button>
+            <button class="btn btn-ghost" onclick="resetABTestUI()" style="font-size:11px;padding:4px 8px" title="Reset A/B stats">🔄 Reset</button>
+            <button class="btn btn-b" onclick="switchTab('template')" style="font-size:11px;padding:4px 8px" title="Configure in Template Studio">⚙️ Edit</button>
+          </div>
+        </div>
+
+        <!-- Winner / Leading Banner -->
+        <div id="dash-ab-verdict" style="background:rgba(0,0,0,0.25);border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:11px;display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+          <span id="dash-ab-verdict-text" style="color:var(--yellow)">⚖️ Gathering statistical data (0 sends)</span>
+          <span id="dash-ab-confidence" style="font-size:10px;font-family:var(--mono);color:var(--text-dim)">Confidence: 0%</span>
+        </div>
+
+        <!-- Dual Variant Battle Grid -->
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <!-- Variant A Card -->
+          <div id="dash-variant-card-a" style="background:rgba(99,102,241,0.06);border:1px solid rgba(99,102,241,0.25);border-radius:10px;padding:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span style="font-size:11px;font-weight:800;color:#818cf8">🅰️ Variant A</span>
+              <span id="dash-ab-rate-a" style="font-size:13px;font-weight:900;color:var(--green)">0% Open</span>
+            </div>
+            <div id="dash-ab-subj-a" style="font-size:11px;color:var(--text);font-style:italic;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="Variant A Subject">Senior Python Developer — Available for {company}</div>
+            <div class="track" style="height:6px;margin-bottom:8px"><div class="fill" id="dash-ab-bar-a" style="width:0%;background:#818cf8"></div></div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;text-align:center;font-size:10px">
+              <div style="background:rgba(0,0,0,0.2);padding:4px;border-radius:6px"><strong id="dash-ab-sent-a" style="color:var(--text)">0</strong><br><span style="color:var(--text-dim);font-size:9px">Sent</span></div>
+              <div style="background:rgba(0,0,0,0.2);padding:4px;border-radius:6px"><strong id="dash-ab-opens-a" style="color:var(--blue)">0</strong><br><span style="color:var(--text-dim);font-size:9px">Opens</span></div>
+              <div style="background:rgba(0,0,0,0.2);padding:4px;border-radius:6px"><strong id="dash-ab-replies-a" style="color:var(--green)">0</strong><br><span style="color:var(--text-dim);font-size:9px">Replies</span></div>
+            </div>
+          </div>
+
+          <!-- Variant B Card -->
+          <div id="dash-variant-card-b" style="background:rgba(168,85,247,0.06);border:1px solid rgba(168,85,247,0.25);border-radius:10px;padding:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span style="font-size:11px;font-weight:800;color:#c084fc">🅱️ Variant B</span>
+              <span id="dash-ab-rate-b" style="font-size:13px;font-weight:900;color:var(--green)">0% Open</span>
+            </div>
+            <div id="dash-ab-subj-b" style="font-size:11px;color:var(--text);font-style:italic;margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="Variant B Subject">Quick question regarding Python Backend roles at {company}</div>
+            <div class="track" style="height:6px;margin-bottom:8px"><div class="fill" id="dash-ab-bar-b" style="width:0%;background:#c084fc"></div></div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;text-align:center;font-size:10px">
+              <div style="background:rgba(0,0,0,0.2);padding:4px;border-radius:6px"><strong id="dash-ab-sent-b" style="color:var(--text)">0</strong><br><span style="color:var(--text-dim);font-size:9px">Sent</span></div>
+              <div style="background:rgba(0,0,0,0.2);padding:4px;border-radius:6px"><strong id="dash-ab-opens-b" style="color:var(--blue)">0</strong><br><span style="color:var(--text-dim);font-size:9px">Opens</span></div>
+              <div style="background:rgba(0,0,0,0.2);padding:4px;border-radius:6px"><strong id="dash-ab-replies-b" style="color:var(--green)">0</strong><br><span style="color:var(--text-dim);font-size:9px">Replies</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Smart Multi-Touch Follow-up Sequence Engine Card -->
+      <div class="card card-3d" id="dash-drip-card" style="margin-bottom:0;background:linear-gradient(135deg,rgba(59,130,246,0.06) 0%,rgba(16,185,129,0.04) 100%);border:1px solid rgba(59,130,246,0.3);padding:16px 18px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span style="font-size:18px">💧</span>
+              <h3 style="margin:0;font-size:14px;font-weight:800;color:var(--text)">Smart Multi-Touch Drip Pipeline</h3>
+              <span class="badge" id="dash-drip-count-badge" style="background:rgba(59,130,246,0.2);color:#93c5fd;font-size:9px;font-weight:800">0 QUEUED</span>
+            </div>
+            <div style="font-size:11px;color:var(--text-dim);margin-top:2px">Autonomous in-thread nudges (Touches 1-4) &bull; Auto-stop on reply</div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="btn btn-g" onclick="triggerDripNowUI()" style="font-size:11px;padding:4px 10px;font-weight:700" title="Run all due follow-ups right now">⚡ Send Due Now</button>
+            <button class="btn btn-ghost" onclick="loadDripQueueUI()" style="font-size:11px;padding:4px 8px" title="Refresh upcoming follow-up queue">🔄 Refresh</button>
+          </div>
+        </div>
+
+        <!-- 4-Touch Sequence Pipeline Visual -->
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:12px;text-align:center;font-size:10px">
+          <div style="background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.2);border-radius:6px;padding:6px 2px">
+            <div style="color:#818cf8;font-weight:800">Touch 1</div>
+            <div style="color:var(--text-dim);font-size:9px">Initial Pitch</div>
+          </div>
+          <div style="background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.2);border-radius:6px;padding:6px 2px">
+            <div style="color:#60a5fa;font-weight:800">Touch 2 (+3d)</div>
+            <div style="color:var(--text-dim);font-size:9px">Value Nudge</div>
+          </div>
+          <div style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.2);border-radius:6px;padding:6px 2px">
+            <div style="color:#fbbf24;font-weight:800">Touch 3 (+7d)</div>
+            <div style="color:var(--text-dim);font-size:9px">Impact Proof</div>
+          </div>
+          <div style="background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.2);border-radius:6px;padding:6px 2px">
+            <div style="color:#34d399;font-weight:800">Touch 4 (+12d)</div>
+            <div style="color:var(--text-dim);font-size:9px">Graceful Close</div>
+          </div>
+        </div>
+
+        <!-- Upcoming Follow-up Queue List -->
+        <div id="dash-drip-queue-container" style="background:rgba(0,0,0,0.25);border:1px solid var(--border);border-radius:10px;padding:8px 10px;max-height:140px;overflow-y:auto">
+          <div id="dash-drip-queue-list" style="font-size:11px;color:var(--text-dim)">Loading upcoming follow-ups...</div>
+        </div>
+      </div>
+    </div>
+
     <!-- Account bars -->
     <div class="accs" id="accs"></div>
 
@@ -7250,6 +7564,77 @@ html, body {
         <button class="token-btn" style="background:rgba(96,165,250,.1);color:var(--blue);border-color:rgba(96,165,250,.25)" onclick="applyIndustryPreset('backend')">&#x2699; Backend</button>
         <button class="token-btn" style="background:rgba(251,191,36,.1);color:var(--yellow);border-color:rgba(251,191,36,.25)" onclick="applyIndustryPreset('data')">&#x1F4CA; Data</button>
         <button class="token-btn" style="background:rgba(167,139,250,.1);color:var(--accent2);border-color:rgba(167,139,250,.25)" onclick="applyIndustryPreset('general')">&#x1F4BC; General</button>
+      </div>
+
+      <!-- ═══ v9.0: A/B SUBJECT LINE SPLIT TEST STUDIO ═══ -->
+      <div class="card" id="ab-studio-card" style="background:linear-gradient(135deg,rgba(168,85,247,0.08) 0%,rgba(99,102,241,0.05) 100%);border:1px solid rgba(168,85,247,0.3);padding:14px 18px;margin:12px 0 16px;border-radius:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span style="font-size:18px">🧪</span>
+            <div>
+              <div style="font-size:13px;font-weight:800;color:var(--text)">A/B Subject Line Split Test Studio</div>
+              <div style="font-size:10px;color:var(--text-dim)">Split test high-converting hooks with auto-winner detection &amp; promotion</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11px;font-weight:700">
+              <input type="checkbox" id="ab-enable-toggle" onchange="toggleABEnabledUI(this.checked)" style="cursor:pointer"/>
+              <span id="ab-enable-label" style="color:var(--text-dim)">A/B Engine: OFF</span>
+            </label>
+            <button class="btn btn-b" onclick="generateABHooksUI()" style="padding:4px 10px;font-size:11px" title="Generate 4 AI Subject Hooks with 1-click apply">✨ AI Hooks</button>
+            <button class="btn btn-p" onclick="saveABTestStudioUI()" style="padding:4px 12px;font-size:11px">💾 Save A/B</button>
+          </div>
+        </div>
+
+        <!-- AI Hook Suggestions Box (collapsible) -->
+        <div id="ab-hooks-box" style="display:none;background:rgba(0,0,0,0.25);border:1px dashed var(--accent);border-radius:10px;padding:12px;margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <span style="font-size:11px;font-weight:800;color:var(--accent)">✨ High-Converting Subject Line Suggestions:</span>
+            <button class="btn btn-ghost" onclick="document.getElementById('ab-hooks-box').style.display='none'" style="padding:2px 6px;font-size:10px">✕</button>
+          </div>
+          <div id="ab-hooks-list" style="display:grid;grid-template-columns:1fr;gap:6px"></div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <!-- Variant A -->
+          <div style="background:rgba(99,102,241,0.06);border:1px solid rgba(99,102,241,0.25);border-radius:10px;padding:10px 12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span style="font-size:11px;font-weight:800;color:#818cf8">🅰️ Variant A (Primary / Control)</span>
+              <span id="ab-stats-badge-a" style="font-size:9px;font-family:var(--mono);color:var(--text-dim)">0 sends</span>
+            </div>
+            <input class="form-input" id="ab-subj-a" placeholder="e.g. Senior Python Developer — Available for {company}" style="font-size:11px" oninput="updateABCharCounters()"/>
+            <div style="display:flex;justify-content:space-between;font-size:9px;color:var(--text-dim);margin-top:3px">
+              <span id="ab-count-a">0 / 60 chars</span>
+              <span id="ab-rate-a">Open: 0% | Reply: 0%</span>
+            </div>
+          </div>
+
+          <!-- Variant B -->
+          <div style="background:rgba(168,85,247,0.06);border:1px solid rgba(168,85,247,0.25);border-radius:10px;padding:10px 12px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <span style="font-size:11px;font-weight:800;color:#c084fc">🅱️ Variant B (Challenger)</span>
+              <span id="ab-stats-badge-b" style="font-size:9px;font-family:var(--mono);color:var(--text-dim)">0 sends</span>
+            </div>
+            <input class="form-input" id="ab-subj-b" placeholder="e.g. Quick question regarding Python Backend roles at {company}" style="font-size:11px" oninput="updateABCharCounters()"/>
+            <div style="display:flex;justify-content:space-between;font-size:9px;color:var(--text-dim);margin-top:3px">
+              <span id="ab-count-b">0 / 60 chars</span>
+              <span id="ab-rate-b">Open: 0% | Reply: 0%</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Controls: Split Slider & Auto-Promote -->
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.06);font-size:11px">
+          <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:220px">
+            <span style="color:var(--text-dim);white-space:nowrap">Traffic Split:</span>
+            <input type="range" id="ab-split-slider" min="10" max="90" value="50" oninput="updateABSplitDisplay(this.value)" style="flex:1;cursor:pointer"/>
+            <span id="ab-split-label" style="font-family:var(--mono);font-weight:700;color:var(--accent);min-width:65px">50% / 50%</span>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text-dim)">
+            <input type="checkbox" id="ab-autopromote-toggle" checked style="cursor:pointer"/>
+            <span>Auto-Promote winner after 20 sends (+15% delta)</span>
+          </label>
+        </div>
       </div>
 
       <div class="form-group">
@@ -8437,11 +8822,13 @@ function switchTab(name,btn){
     loadHourlyHeatmap();
     if(typeof loadCampaignsUI==='function')loadCampaignsUI();
     if(typeof loadCooldownStatsUI==='function')loadCooldownStatsUI();
+    if(typeof loadABTestDashboardUI==='function')loadABTestDashboardUI();
+    if(typeof loadDripQueueUI==='function')loadDripQueueUI();
   }
   if(name==='interviews'){if(typeof loadInterviewsUI==='function')loadInterviewsUI()}
   if(name==='matching'){if(typeof loadCandidateProfileUI==='function')loadCandidateProfileUI();if(typeof loadResumeProfilesUI==='function')loadResumeProfilesUI()}
   if(name==='recruiters'){if(typeof loadRecruitersUI==='function')loadRecruitersUI();if(typeof loadSuppressionUI==='function')loadSuppressionUI();if(typeof loadBlockedDomainsUI==='function')loadBlockedDomainsUI()}
-  if(name==='template'){loadTemplate();loadLeadSelectorOptions()}
+  if(name==='template'){loadTemplate();loadLeadSelectorOptions();if(typeof loadABTestStudioUI==='function')loadABTestStudioUI();}
   if(name==='emails'){loadEmailRecordsUI();loadEmailFiles();}
   if(name==='analytics'){loadAnalytics();}
   if(name==='jobs')loadJobs('all');
@@ -11413,6 +11800,393 @@ function saveComposerDraftUI(){
   showToast('💾 Draft saved locally', 'info');
 }
 
+// ══════════ v9.0: A/B TESTING STUDIO & SMART DRIP PIPELINE CONTROLLERS ══════════
+var _abConfigCache = null;
+
+async function loadABTestStudioUI() {
+  try {
+    var res = await fetch('/api/ab-test');
+    var d = await res.json();
+    if (!d.ok) return;
+    _abConfigCache = d;
+
+    var toggle = document.getElementById('ab-enable-toggle');
+    var lbl = document.getElementById('ab-enable-label');
+    var subjA = document.getElementById('ab-subj-a');
+    var subjB = document.getElementById('ab-subj-b');
+    var slider = document.getElementById('ab-split-slider');
+    var autoPromote = document.getElementById('ab-autopromote-toggle');
+
+    if (toggle) toggle.checked = Boolean(d.enabled);
+    if (lbl) {
+      lbl.textContent = d.enabled ? 'A/B Engine: ON' : 'A/B Engine: OFF';
+      lbl.style.color = d.enabled ? 'var(--green)' : 'var(--text-dim)';
+    }
+    if (subjA && d.variantA) subjA.value = d.variantA.subject || '';
+    if (subjB && d.variantB) subjB.value = d.variantB.subject || '';
+    if (slider) {
+      slider.value = d.splitRatio || 50;
+      updateABSplitDisplay(slider.value);
+    }
+    if (autoPromote) autoPromote.checked = (d.autoPromoteWinner !== false);
+
+    // Update stats pill on variant cards in template studio
+    var sentA = d.variantA ? d.variantA.sent || 0 : 0;
+    var opensA = d.variantA ? d.variantA.opened || 0 : 0;
+    var repliesA = d.variantA ? d.variantA.replied || 0 : 0;
+    var rateA = d.variantA && d.variantA.openRate ? d.variantA.openRate : (sentA > 0 ? ((opensA/sentA)*100).toFixed(1) : '0.0');
+    var repRateA = d.variantA && d.variantA.replyRate ? d.variantA.replyRate : (sentA > 0 ? ((repliesA/sentA)*100).toFixed(1) : '0.0');
+
+    var sentB = d.variantB ? d.variantB.sent || 0 : 0;
+    var opensB = d.variantB ? d.variantB.opened || 0 : 0;
+    var repliesB = d.variantB ? d.variantB.replied || 0 : 0;
+    var rateB = d.variantB && d.variantB.openRate ? d.variantB.openRate : (sentB > 0 ? ((opensB/sentB)*100).toFixed(1) : '0.0');
+    var repRateB = d.variantB && d.variantB.replyRate ? d.variantB.replyRate : (sentB > 0 ? ((repliesB/sentB)*100).toFixed(1) : '0.0');
+
+    var badgeA = document.getElementById('ab-stats-badge-a');
+    if (badgeA) badgeA.textContent = sentA + ' sent | ' + opensA + ' opens';
+    var rateElA = document.getElementById('ab-rate-a');
+    if (rateElA) rateElA.textContent = 'Open: ' + rateA + '% | Reply: ' + repRateA + '%';
+
+    var badgeB = document.getElementById('ab-stats-badge-b');
+    if (badgeB) badgeB.textContent = sentB + ' sent | ' + opensB + ' opens';
+    var rateElB = document.getElementById('ab-rate-b');
+    if (rateElB) rateElB.textContent = 'Open: ' + rateB + '% | Reply: ' + repRateB + '%';
+
+    updateABCharCounters();
+  } catch(e) {
+    console.warn('[ABTestStudio] Failed to load:', e);
+  }
+}
+
+function toggleABEnabledUI(enabled) {
+  var lbl = document.getElementById('ab-enable-label');
+  if (lbl) {
+    lbl.textContent = enabled ? 'A/B Engine: ON' : 'A/B Engine: OFF';
+    lbl.style.color = enabled ? 'var(--green)' : 'var(--text-dim)';
+  }
+}
+
+function updateABSplitDisplay(val) {
+  var a = parseInt(val, 10) || 50;
+  var b = 100 - a;
+  var el = document.getElementById('ab-split-label');
+  if (el) el.textContent = a + '% / ' + b + '%';
+}
+
+function updateABCharCounters() {
+  var a = (document.getElementById('ab-subj-a') || {}).value || '';
+  var b = (document.getElementById('ab-subj-b') || {}).value || '';
+  var cntA = document.getElementById('ab-count-a');
+  var cntB = document.getElementById('ab-count-b');
+  if (cntA) cntA.textContent = a.length + ' / 60 chars';
+  if (cntB) cntB.textContent = b.length + ' / 60 chars';
+}
+
+async function saveABTestStudioUI() {
+  try {
+    var enabled = document.getElementById('ab-enable-toggle') ? document.getElementById('ab-enable-toggle').checked : false;
+    var subjA = (document.getElementById('ab-subj-a') || {}).value || '';
+    var subjB = (document.getElementById('ab-subj-b') || {}).value || '';
+    var split = parseInt((document.getElementById('ab-split-slider') || {}).value, 10) || 50;
+    var autoPromote = document.getElementById('ab-autopromote-toggle') ? document.getElementById('ab-autopromote-toggle').checked : true;
+
+    var payload = {
+      enabled: enabled,
+      splitRatio: split,
+      autoPromoteWinner: autoPromote,
+      variantA: { subject: subjA },
+      variantB: { subject: subjB }
+    };
+
+    var res = await fetch('/api/ab-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    var d = await res.json();
+    if (d.ok) {
+      showToast('🧪 A/B Testing settings saved!', 'success');
+      loadABTestStudioUI();
+      loadABTestDashboardUI();
+    } else {
+      showToast('Failed to save A/B settings: ' + (d.error || 'Unknown'), 'error');
+    }
+  } catch(e) {
+    showToast('Network error saving A/B settings', 'error');
+  }
+}
+
+async function generateABHooksUI() {
+  var box = document.getElementById('ab-hooks-box');
+  var list = document.getElementById('ab-hooks-list');
+  if (!box || !list) return;
+
+  box.style.display = 'block';
+  list.innerHTML = '<div style="font-size:11px;color:var(--text-dim);font-style:italic">Generating high-converting subject hooks...</div>';
+
+  try {
+    var role = (document.getElementById('ai-jd-role') || {}).value || 'Python Backend Developer';
+    var company = (document.getElementById('ai-jd-company') || {}).value || '{company}';
+    var res = await fetch('/api/ab-test/suggestions?role=' + encodeURIComponent(role) + '&company=' + encodeURIComponent(company));
+    var d = await res.json();
+    if (d.ok && d.suggestions && d.suggestions.length > 0) {
+      list.innerHTML = d.suggestions.map(function(s, idx) {
+        return '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:6px;padding:6px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+          '<div style="flex:1"><span style="font-size:10px;font-weight:700;color:var(--accent);text-transform:uppercase">' + escHtml(s.style) + ': </span>' +
+          '<span style="font-size:11px;color:var(--text)">' + escHtml(s.subject) + '</span></div>' +
+          '<div style="display:flex;gap:4px">' +
+            '<button class="btn btn-ghost" style="padding:2px 6px;font-size:10px" onclick="applyABHook(' + idx + ', \'A\')">Use A</button>' +
+            '<button class="btn btn-ghost" style="padding:2px 6px;font-size:10px" onclick="applyABHook(' + idx + ', \'B\')">Use B</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+      window._currentABSuggestions = d.suggestions;
+    } else {
+      list.innerHTML = '<div style="font-size:11px;color:var(--yellow)">Could not generate suggestions. Try again.</div>';
+    }
+  } catch(e) {
+    list.innerHTML = '<div style="font-size:11px;color:var(--red)">Failed to fetch suggestions.</div>';
+  }
+}
+
+function applyABHook(idx, variant) {
+  if (!window._currentABSuggestions || !window._currentABSuggestions[idx]) return;
+  var hook = window._currentABSuggestions[idx].subject;
+  var targetId = variant === 'B' ? 'ab-subj-b' : 'ab-subj-a';
+  var input = document.getElementById(targetId);
+  if (input) {
+    input.value = hook;
+    updateABCharCounters();
+    showToast('Applied hook to Variant ' + variant + '!', 'info');
+  }
+}
+
+async function loadABTestDashboardUI() {
+  try {
+    var res = await fetch('/api/ab-test');
+    var d = await res.json();
+    if (!d.ok) return;
+
+    var statusBadge = document.getElementById('dash-ab-status-badge');
+    if (statusBadge) {
+      if (!d.enabled) {
+        statusBadge.textContent = 'OFF';
+        statusBadge.style.background = 'rgba(239,68,68,0.2)';
+        statusBadge.style.color = '#fca5a5';
+      } else {
+        var aSplit = d.splitRatio || 50;
+        var bSplit = 100 - aSplit;
+        statusBadge.textContent = aSplit + '/' + bSplit + ' SPLIT';
+        statusBadge.style.background = 'rgba(168,85,247,0.2)';
+        statusBadge.style.color = '#c084fc';
+      }
+    }
+
+    var a = d.variantA || { sent: 0, opened: 0, replied: 0 };
+    var b = d.variantB || { sent: 0, opened: 0, replied: 0 };
+
+    setTxt('dash-ab-sent-a', a.sent || 0);
+    setTxt('dash-ab-opens-a', a.opened || 0);
+    setTxt('dash-ab-replies-a', a.replied || 0);
+    setTxt('dash-ab-rate-a', (d.comparison ? d.comparison.openRateA : 0) + '% Open');
+    setWidth('dash-ab-bar-a', (d.comparison ? Math.min(100, d.comparison.openRateA) : 0) + '%');
+    var subjElA = document.getElementById('dash-ab-subj-a');
+    if (subjElA) {
+      subjElA.textContent = a.subject || 'Default Control Subject';
+      subjElA.title = a.subject || '';
+    }
+
+    setTxt('dash-ab-sent-b', b.sent || 0);
+    setTxt('dash-ab-opens-b', b.opened || 0);
+    setTxt('dash-ab-replies-b', b.replied || 0);
+    setTxt('dash-ab-rate-b', (d.comparison ? d.comparison.openRateB : 0) + '% Open');
+    setWidth('dash-ab-bar-b', (d.comparison ? Math.min(100, d.comparison.openRateB) : 0) + '%');
+    var subjElB = document.getElementById('dash-ab-subj-b');
+    if (subjElB) {
+      subjElB.textContent = b.subject || 'Challenger Subject B';
+      subjElB.title = b.subject || '';
+    }
+
+    var verdictText = document.getElementById('dash-ab-verdict-text');
+    var confText = document.getElementById('dash-ab-confidence');
+    var promoteBtn = document.getElementById('dash-ab-promote-btn');
+
+    if (verdictText && d.comparison) {
+      if (d.comparison.winner === 'A') {
+        verdictText.innerHTML = '🏆 <strong>Variant A is WINNING</strong> (+ ' + d.comparison.delta + '% open rate)';
+        verdictText.style.color = '#818cf8';
+        if (promoteBtn) promoteBtn.style.display = 'inline-block';
+      } else if (d.comparison.winner === 'B') {
+        verdictText.innerHTML = '🏆 <strong>Variant B is WINNING</strong> (+ ' + d.comparison.delta + '% open rate)';
+        verdictText.style.color = '#c084fc';
+        if (promoteBtn) promoteBtn.style.display = 'inline-block';
+      } else if (d.comparison.leading) {
+        verdictText.innerHTML = '⚡ <strong>Variant ' + d.comparison.leading + ' leading</strong> (+ ' + d.comparison.delta + '% open rate)';
+        verdictText.style.color = 'var(--text-bright)';
+      } else {
+        verdictText.innerHTML = '⚖️ Gathering data (' + d.totalSends + '/20 minimum sends)';
+        verdictText.style.color = 'var(--text-dim)';
+      }
+    }
+    if (confText && d.comparison) {
+      confText.textContent = 'Confidence: ' + (d.comparison.confidence || 0) + '%';
+    }
+  } catch(e) {
+    console.warn('[ABDashboard] Failed to load:', e);
+  }
+}
+
+async function promoteABWinnerUI(variantKey) {
+  if (!confirm('Promote winning variant as your primary template subject line?')) return;
+  try {
+    var res = await fetch('/api/ab-test/promote-winner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(variantKey ? { variantKey: variantKey } : {})
+    });
+    var d = await res.json();
+    if (d.ok) {
+      showToast('🏆 Variant ' + d.winner + ' promoted to Primary Template Subject!', 'success');
+      loadABTestDashboardUI();
+      loadABTestStudioUI();
+      if (typeof loadTemplate === 'function') loadTemplate();
+    } else {
+      showToast('Could not promote winner: ' + (d.error || 'No clear winner yet'), 'warn');
+    }
+  } catch(e) {
+    showToast('Network error promoting winner', 'error');
+  }
+}
+
+async function resetABTestUI() {
+  if (!confirm('Reset all A/B testing send, open, and reply statistics?')) return;
+  try {
+    var res = await fetch('/api/ab-test/reset', { method: 'POST' });
+    var d = await res.json();
+    if (d.ok) {
+      showToast('🔄 A/B Testing statistics reset!', 'info');
+      loadABTestDashboardUI();
+      loadABTestStudioUI();
+    }
+  } catch(e) {
+    showToast('Failed to reset A/B stats', 'error');
+  }
+}
+
+// ─── MULTI-TOUCH DRIP SEQUENCE PIPELINE CONTROLLERS ───
+async function loadDripQueueUI() {
+  var list = document.getElementById('dash-drip-queue-list');
+  var badge = document.getElementById('dash-drip-count-badge');
+  if (!list) return;
+
+  try {
+    var res = await fetch('/api/drip/queue');
+    var d = await res.json();
+    if (!d.ok) return;
+
+    if (badge) badge.textContent = (d.count || 0) + ' QUEUED';
+
+    if (!d.queue || d.queue.length === 0) {
+      list.innerHTML = '<div style="text-align:center;padding:12px;color:var(--text-dim)">No pending follow-ups due right now. New leads will automatically queue Touch 2 (+3d).</div>';
+      return;
+    }
+
+    list.innerHTML = d.queue.map(function(item) {
+      var id = item.jobId || item.id || item.email;
+      var isDue = item.urgency === 'DUE_NOW' || item.isDue;
+      var dueStr = item.dueDate || item.nextFollowupDue || '';
+      var daysStr = item.diffDays !== undefined ? item.diffDays : (item.daysUntilDue !== undefined ? item.daysUntilDue : 0);
+      var dueBadge = isDue ?
+        '<span style="background:rgba(239,68,68,0.2);color:#fca5a5;padding:2px 6px;border-radius:4px;font-size:9px;font-weight:700">⚡ DUE NOW</span>' :
+        '<span style="color:var(--text-dim);font-size:10px">Due ' + escHtml(dueStr) + ' (' + daysStr + 'd)</span>';
+
+      var stopped = Boolean(item.sequenceStopped);
+      var statusBadge = stopped ?
+        '<span style="background:rgba(245,158,11,0.2);color:#fcd34d;padding:2px 6px;border-radius:4px;font-size:9px;font-weight:700">PAUSED</span>' :
+        dueBadge;
+
+      var stepLabel = item.stepName || (item.stepConfig ? item.stepConfig.name : 'Follow-up Step ' + item.nextStep);
+
+      return '<div style="background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+        '<div style="flex:1;min-width:0">' +
+          '<div style="display:flex;align-items:center;gap:6px">' +
+            '<strong style="color:var(--text);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + escHtml(item.company || 'Unknown') + '</strong>' +
+            '<span style="color:var(--text-dim);font-size:10px">(' + escHtml(item.email) + ')</span>' +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:6px;margin-top:2px">' +
+            '<span style="color:var(--accent);font-size:10px;font-weight:700">Touch ' + item.nextStep + ': ' + escHtml(stepLabel) + '</span>' +
+            statusBadge +
+          '</div>' +
+        '</div>' +
+        '<div style="display:flex;gap:4px;align-items:center">' +
+          '<button class="btn btn-g" style="padding:3px 8px;font-size:10px;font-weight:700" onclick="sendSingleDripUI(\'' + escAttr(id) + '\')" title="Send this follow-up immediately">⚡ Send</button>' +
+          '<button class="btn btn-ghost" style="padding:3px 6px;font-size:10px" onclick="toggleDripLeadUI(\'' + escAttr(id) + '\', ' + stopped + ')" title="' + (stopped ? 'Resume sequence' : 'Pause sequence') + '">' +
+            (stopped ? '▶️' : '⏸️') +
+          '</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  } catch(e) {
+    console.warn('[DripQueue] Failed to load:', e);
+  }
+}
+
+async function triggerDripNowUI() {
+  try {
+    showToast('⚡ Processing due follow-ups...', 'info');
+    var res = await fetch('/api/drip/trigger-now', { method: 'POST' });
+    var d = await res.json();
+    if (d.ok) {
+      showToast('✅ Sent ' + d.processed + ' due follow-up email(s)!', 'success');
+      loadDripQueueUI();
+    } else {
+      showToast('Drip run error: ' + (d.error || 'Unknown'), 'error');
+    }
+  } catch(e) {
+    showToast('Network error triggering follow-ups', 'error');
+  }
+}
+
+async function sendSingleDripUI(id) {
+  try {
+    showToast('Sending in-thread follow-up...', 'info');
+    var res = await fetch('/api/drip/send-single', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      showToast('📩 Follow-up (' + (d.stepName || 'Touch') + ') delivered!', 'success');
+      loadDripQueueUI();
+    } else {
+      showToast('Follow-up error: ' + (d.error || 'Failed'), 'error');
+    }
+  } catch(e) {
+    showToast('Network error sending follow-up', 'error');
+  }
+}
+
+async function toggleDripLeadUI(id, currentlyStopped) {
+  try {
+    var res = await fetch('/api/drip/stop-lead', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id, stopped: !currentlyStopped })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      showToast(currentlyStopped ? '▶️ Sequence resumed' : '⏸️ Sequence paused', 'info');
+      loadDripQueueUI();
+    } else {
+      showToast('Error toggling sequence', 'error');
+    }
+  } catch(e) {
+    showToast('Network error toggling sequence', 'error');
+  }
+}
+
 // ══════════ WORKER TELEMETRY & ERROR BOUNDARY (Section 24 & 33) ══════════
 async function pollWorkerTelemetryUI(){
   try {
@@ -11422,6 +12196,9 @@ async function pollWorkerTelemetryUI(){
     var queueEl = document.getElementById('worker-queue-text');
     if(statusEl) statusEl.textContent = '● ' + d.status;
     if(queueEl) queueEl.textContent = d.queueSize;
+    if(document.getElementById('panel-dashboard') && document.getElementById('panel-dashboard').classList.contains('active')) {
+      if(typeof loadABTestDashboardUI === 'function') loadABTestDashboardUI();
+    }
   } catch(e) {}
 }
 setInterval(pollWorkerTelemetryUI, 5000);
