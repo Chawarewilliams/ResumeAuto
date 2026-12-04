@@ -23,20 +23,19 @@ const express = require("express");
 const Imap = require("imap");
 const { simpleParser } = require("mailparser");
 const dns = require("dns");
-// Ensure robust DNS resolution using reliable public DNS (fixes Windows 127.0.0.1 loopback ECONNREFUSED)
+// Ensure robust DNS resolution using reliable public DNS (fixes Windows IPv6/loopback ECONNREFUSED)
 try {
-  const currentServers = dns.getServers();
-  if (!currentServers || currentServers.length === 0 || currentServers.some(s => s === "127.0.0.1" || s === "::1")) {
-    dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
-  }
+  dns.setServers(["8.8.8.8", "1.1.1.1", "8.8.4.4"]);
 } catch (e) {
   try { dns.setServers(["8.8.8.8", "1.1.1.1"]); } catch(_) {}
 }
 const net = require("net");
+const zlib = require("zlib");
 
 // ─── RESUMEAUTO V9 INTELLIGENT ENGINE MODULES ──────────────────
 const { isSuppressed, addSuppression, removeSuppression, getSuppressionSummary } = require("./engine/suppression");
-const { createJobRecord, findDuplicateJob, APPLICATION_STATUSES } = require("./engine/jobModel");
+const { createJobRecord, findDuplicateJob, APPLICATION_STATUSES, CRM_PIPELINE_STAGES } = require("./engine/jobModel");
+const { loadFeatureFlags, saveFeatureFlags, isFeatureEnabled } = require("./engine/featureFlags");
 const { checkOutreachSafety, recordOutreach, loadRecruiters, upsertRecruiter } = require("./engine/recruiterModel");
 const { calculateJobMatch, getCandidateProfile, saveCandidateProfile } = require("./engine/matchingEngine");
 const { getAllResumesWithMetadata, selectOptimalResume } = require("./engine/resumeManager");
@@ -76,6 +75,40 @@ const {
   formatDripEmail,
   getUpcomingDripQueue,
 } = require("./engine/dripEngine");
+const {
+  initDuplicateShield,
+  isDuplicateEmail,
+  getDuplicateDetails,
+  registerSentEmail,
+  deduplicateSentLog,
+  filterOutDuplicates,
+  getDuplicateShieldStats,
+} = require("./engine/duplicateShield");
+
+// ─── RESUMEAUTO V10.0 APEX ENGINE MODULES ───────────────────────
+const { processSpintax, countVariations } = require("./engine/spintaxEngine");
+const { scoreEmail, SPAM_TRIGGERS } = require("./engine/spamScorer");
+const { PROVIDERS, rotateProvider, getProviderFromEmail } = require("./engine/multiSmtp");
+const { getWarmupLimit: getEngineWarmupLimit, isInWarmup, recordWarmupSend, getWarmupStatus, initWarmup } = require("./engine/warmupEngine");
+const { classifyBounce, recordBounce, getBounceStats, loadBounces } = require("./engine/bounceHandler");
+const { classifyReply, categorizeInbox, getReplyStats, CATEGORIES: REPLY_CATEGORIES } = require("./engine/replyClassifier");
+const { recordSendEvent, recordOpenEvent, recordReplyEvent, getOptimalSendTime, getHeatmapData, shouldSendNow } = require("./engine/sendTimeOptimizer");
+const { loadCampaigns, saveCampaigns, addCampaign, removeCampaign, updateCampaignStatus, getCampaignStats } = require("./engine/campaignScheduler");
+const { exportSentLogCSV, exportAnalyticsJSON, exportCampaignReport, generateDailyDigest } = require("./engine/reportExporter");
+const { recordFunnelEvent, getFunnelStats } = require("./engine/funnelAnalytics");
+const { wsManager, initWebSocket, broadcastLog, broadcastState, broadcastAnalytics, broadcastNotification } = require("./engine/wsManager");
+const roleSections = require("./engine/roleSections");
+const {
+  loadRoleSections,
+  saveRoleSections,
+  getActiveSection,
+  setActiveSection,
+  updateSection,
+  getAllSectionsWithStats,
+  countLeadsInFile,
+  getSectionLeads,
+  saveSectionLeads,
+} = roleSections;
 
 // ─── IMAP RESILIENCE PATCH (prevents unhandled fetchCache crash) ──
 try {
@@ -160,6 +193,116 @@ const TEMPLATE_FILE = "./template.json";
 const JOBS_FILE     = "./jobs.json";
 const SETTINGS_FILE = "./settings.json";
 
+// ─── HIGH-PERFORMANCE IN-MEMORY SENT LOG CACHE ───────────────
+class SentLogCache {
+  constructor(filePath) {
+    this.filePath = filePath;
+    this.lastMtime = 0;
+    this.emailMap = new Map();
+    this.domainMap = new Map();
+    this.parsedLines = [];
+    this.totalSent = 0;
+  }
+
+  ensureFresh() {
+    if (!fs.existsSync(this.filePath)) {
+      this.emailMap.clear();
+      this.domainMap.clear();
+      this.parsedLines = [];
+      this.totalSent = 0;
+      return;
+    }
+    try {
+      const stat = fs.statSync(this.filePath);
+      if (stat.mtimeMs !== this.lastMtime) {
+        const content = fs.readFileSync(this.filePath, "utf8");
+        const lines = content.split("\n").filter(Boolean);
+        this.emailMap.clear();
+        this.domainMap.clear();
+        const parsed = [];
+
+        for (const line of lines) {
+          const parts = line.trim().split("|");
+          if (parts.length >= 1) {
+            const email = parts[0].toLowerCase().trim();
+            const date = parts[1] || "Unknown";
+            const hour = parts[2] ? parts[2].padStart(2, "0") + ":00" : "Unknown";
+            let daysAgo = null;
+            if (date && date.includes("-")) {
+              const diffMs = Date.now() - new Date(date).getTime();
+              daysAgo = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+            }
+            const rec = { email: parts[0].trim(), date, hour, daysAgo, source: "sent_log" };
+            parsed.push(rec);
+
+            let list = this.emailMap.get(email);
+            if (!list) {
+              list = [];
+              this.emailMap.set(email, list);
+            }
+            list.push(rec);
+
+            if (email.includes("@")) {
+              const domain = email.split("@")[1];
+              let domSet = this.domainMap.get(domain);
+              if (!domSet) {
+                domSet = new Set();
+                this.domainMap.set(domain, domSet);
+              }
+              domSet.add(parts[0].trim());
+            }
+          }
+        }
+
+        this.parsedLines = parsed;
+        this.totalSent = parsed.length;
+        this.lastMtime = stat.mtimeMs;
+      }
+    } catch(e) {}
+  }
+
+  getRecords(email) {
+    this.ensureFresh();
+    const clean = (email || "").toLowerCase().trim();
+    return this.emailMap.get(clean) || [];
+  }
+
+  hasSent(email) {
+    this.ensureFresh();
+    const clean = (email || "").toLowerCase().trim();
+    return this.emailMap.has(clean);
+  }
+
+  getDomainColleagues(domain, excludeEmail = "") {
+    this.ensureFresh();
+    const dom = (domain || "").toLowerCase().trim();
+    const exc = (excludeEmail || "").toLowerCase().trim();
+    const set = this.domainMap.get(dom);
+    if (!set) return [];
+    const res = [];
+    for (const em of set) {
+      if (em.toLowerCase() !== exc) {
+        const recs = this.emailMap.get(em.toLowerCase());
+        const lastRec = recs ? recs[recs.length - 1] : null;
+        res.push({ email: em, date: lastRec?.date || "Unknown" });
+      }
+    }
+    return res;
+  }
+
+  getTotalCount() {
+    this.ensureFresh();
+    return this.totalSent;
+  }
+
+  getAllRecords() {
+    this.ensureFresh();
+    return this.parsedLines;
+  }
+}
+
+const sentLogCache = new SentLogCache(SENT_LOG);
+
 function ensureDefaultFilesExist() {
   try {
     if (!fs.existsSync(TEMPLATE_FILE)) {
@@ -226,6 +369,7 @@ const DEFAULT_CONFIG = {
   autoPersonalizeLeads: process.env.AUTO_PERSONALIZE_LEADS !== "false", // per-lead AI pitch
   autoDripIntervalMinutes: parseInt(process.env.AUTO_DRIP_INTERVAL) || 30, // scan drip every 30m
   autoStartOnBoot: process.env.AUTO_START === "true" || false,
+  strictZeroDuplicates: process.env.STRICT_ZERO_DUPLICATES !== "false",
 };
 
 
@@ -430,6 +574,12 @@ let TEMPLATE = {
 
 function loadTemplate() {
   try {
+    const activeSec = (typeof getActiveSection === "function") ? getActiveSection() : null;
+    if (activeSec) {
+      if (activeSec.subject) TEMPLATE.subject = activeSec.subject;
+      if (activeSec.plainText) TEMPLATE.plainText = activeSec.plainText;
+      if (activeSec.html) TEMPLATE.html = activeSec.html;
+    }
     if (fs.existsSync(TEMPLATE_FILE)) {
       const t = JSON.parse(fs.readFileSync(TEMPLATE_FILE, "utf8"));
       Object.assign(TEMPLATE, t);
@@ -441,6 +591,16 @@ loadTemplate();
 function saveTemplateData(data) {
   Object.assign(TEMPLATE, data);
   fs.writeFileSync(TEMPLATE_FILE, JSON.stringify(TEMPLATE, null, 2));
+  try {
+    const activeSec = (typeof getActiveSection === "function") ? getActiveSection() : null;
+    if (activeSec && activeSec.id) {
+      updateSection(activeSec.id, {
+        subject: TEMPLATE.subject,
+        plainText: TEMPLATE.plainText,
+        html: TEMPLATE.html
+      });
+    }
+  } catch (_) {}
 }
 
 function formatCompanyPlaceholders(str, company, personalization = "") {
@@ -519,12 +679,29 @@ function getHtmlEmail(company, personalization = "", trackingJobId = null) {
 // ─── AI ENGINE (GEMINI API + HEURISTICS) ─────────────────────
 const _personalizationCache = new Map();
 async function callGeminiApi(prompt) {
-  const apiKey = (CONFIG.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
+  const apiKey = (process.env.OPENAI_API_KEY || CONFIG.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey) return null;
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3500);
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    if (apiKey.startsWith("sk-") && !apiKey.startsWith("sk-ant-")) {
+      const res = await fetch("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: "gpt-4o-mini",
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0.6,
+          max_tokens: 180
+        })
+      });
+      clearTimeout(timeout);
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data.choices?.[0]?.message?.content?.trim() || null;
+    }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -533,7 +710,7 @@ async function callGeminiApi(prompt) {
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {
           temperature: 0.6,
-          maxOutputTokens: 140
+          maxOutputTokens: 180
         }
       })
     });
@@ -1270,6 +1447,7 @@ function addLog(msg, type = "info") {
   const entry = { time: new Date().toLocaleTimeString(), msg, type };
   state.log.unshift(entry);
   if (state.log.length > 300) state.log.pop();
+  try { broadcastLog(entry); } catch (_) {}
   if (shouldLogToTerminal(msg)) {
     console.log(`[${entry.time}] ${msg}`);
   }
@@ -1278,14 +1456,18 @@ function addLog(msg, type = "info") {
 // ─── SENT LOG (with in-memory store & date/hour tracking) ─────
 let _sentLogEntriesCache = null;
 let _sentLogSetCache = null;
+let _sentLogLatestMapCache = null;
+let _apiEmailsCache = null;
+let _autopilotLastSig = "";
 const _directSendsInProgress = new Set();
 
 function loadSentLogData() {
-  if (_sentLogEntriesCache && _sentLogSetCache) {
-    return { entries: _sentLogEntriesCache, set: _sentLogSetCache };
+  if (_sentLogEntriesCache && _sentLogSetCache && _sentLogLatestMapCache) {
+    return { entries: _sentLogEntriesCache, set: _sentLogSetCache, latestMap: _sentLogLatestMapCache };
   }
   const entries = [];
   const set = new Set();
+  const latestMap = new Map();
   if (fs.existsSync(SENT_LOG)) {
     try {
       const raw = fs.readFileSync(SENT_LOG, "utf8");
@@ -1299,6 +1481,7 @@ function loadSentLogData() {
         const hour = (parts.length >= 3 && parts[2]) ? parseInt(parts[2].trim(), 10) : null;
         entries.push({ email, date, hour });
         set.add(email);
+        latestMap.set(email, date);
       }
     } catch (e) {
       console.error("Error reading sent log:", e.message);
@@ -1306,12 +1489,16 @@ function loadSentLogData() {
   }
   _sentLogEntriesCache = entries;
   _sentLogSetCache = set;
-  return { entries, set };
+  _sentLogLatestMapCache = latestMap;
+  return { entries, set, latestMap };
 }
 
 function invalidateSentLogCache() {
   _sentLogEntriesCache = null;
   _sentLogSetCache = null;
+  _sentLogLatestMapCache = null;
+  _apiEmailsCache = null;
+  _autopilotLastSig = "";
   _analyticsCacheTime = 0;
 }
 
@@ -1324,39 +1511,43 @@ function loadSentLog() {
 // After 6 months, they automatically unlock and can be contacted again.
 const COOLDOWN_MONTHS = 6;
 
+let _cutoffCacheMin = 0;
+let _cutoffCacheVal = "";
 function getCooldownCutoffDate() {
+  const nowMin = Math.floor(Date.now() / 60000);
+  if (nowMin === _cutoffCacheMin && _cutoffCacheVal) return _cutoffCacheVal;
   const d = new Date();
   d.setMonth(d.getMonth() - COOLDOWN_MONTHS);
-  return d.toISOString().split("T")[0]; // YYYY-MM-DD
+  _cutoffCacheVal = d.toISOString().split("T")[0]; // YYYY-MM-DD
+  _cutoffCacheMin = nowMin;
+  return _cutoffCacheVal;
 }
 
 function loadSentLogCooldown() {
-  const { entries } = loadSentLogData();
+  const { latestMap } = loadSentLogData();
   const cutoff = getCooldownCutoffDate();
   const cooldownSet = new Set();
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
+  for (const [email, date] of latestMap.entries()) {
     // If date is "earlier" (pre-date tracking), treat as within cooldown (safe default)
-    if (e.date === "earlier" || e.date >= cutoff) {
-      cooldownSet.add(e.email);
+    if (date === "earlier" || date >= cutoff) {
+      cooldownSet.add(email);
     }
   }
   return cooldownSet;
 }
 
 function isInCooldown(email) {
-  const { entries } = loadSentLogData();
-  const cutoff = getCooldownCutoffDate();
+  const { latestMap } = loadSentLogData();
   const emailLower = email.toLowerCase();
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].email === emailLower) {
-      if (entries[i].date === "earlier" || entries[i].date >= cutoff) {
-        return { inCooldown: true, lastSentDate: entries[i].date, unlockDate: getUnlockDate(entries[i].date) };
-      }
-      return { inCooldown: false, lastSentDate: entries[i].date, unlockDate: null };
-    }
+  const lastDate = latestMap.get(emailLower);
+  if (!lastDate) {
+    return { inCooldown: false, lastSentDate: null, unlockDate: null };
   }
-  return { inCooldown: false, lastSentDate: null, unlockDate: null };
+  const cutoff = getCooldownCutoffDate();
+  if (lastDate === "earlier" || lastDate >= cutoff) {
+    return { inCooldown: true, lastSentDate: lastDate, unlockDate: getUnlockDate(lastDate) };
+  }
+  return { inCooldown: false, lastSentDate: lastDate, unlockDate: null };
 }
 
 function getUnlockDate(sentDate) {
@@ -1398,12 +1589,16 @@ function markSent(email, company = "", account = "") {
   const date = now.toISOString().split("T")[0];
   const hour = now.getHours();
   const emailLower = email.toLowerCase();
-  fs.appendFileSync(SENT_LOG, `${emailLower}|${date}|${hour}\n`);
 
-  if (_sentLogEntriesCache && _sentLogSetCache) {
+  // Atomically register with Zero-Duplicate Protection Shield
+  registerSentEmail(emailLower, { date, hour, company });
+
+  if (_sentLogEntriesCache && _sentLogSetCache && _sentLogLatestMapCache) {
     _sentLogEntriesCache.push({ email: emailLower, date, hour });
     _sentLogSetCache.add(emailLower);
+    _sentLogLatestMapCache.set(emailLower, date);
   }
+  _autopilotLastSig = "";
   invalidateAnalyticsCache();
 }
 
@@ -1419,15 +1614,17 @@ function instantLockEmails(emailList) {
     if (em && em.includes("@") && !seen.has(em)) {
       seen.add(em);
       valid.push(`${em}|${date}|${hour}`);
-      if (_sentLogEntriesCache && _sentLogSetCache) {
+      if (_sentLogEntriesCache && _sentLogSetCache && _sentLogLatestMapCache) {
         _sentLogEntriesCache.push({ email: em, date, hour });
         _sentLogSetCache.add(em);
+        _sentLogLatestMapCache.set(em, date);
       }
     }
   }
 
   if (valid.length > 0) {
     fs.appendFileSync(SENT_LOG, valid.join("\n") + "\n");
+    _autopilotLastSig = "";
     invalidateAnalyticsCache();
   }
   return valid.length;
@@ -1456,6 +1653,7 @@ function unlockEmailsFromSentLog(emailList) {
   fs.writeFileSync(SENT_LOG, remaining.join("\n") + (remaining.length > 0 ? "\n" : ""));
   invalidateSentLogCache();
   invalidateAnalyticsCache();
+  try { initDuplicateShield(); } catch (_) {}
   return removedCount;
 }
 
@@ -1733,24 +1931,35 @@ function getAnalyticsBundle() {
 // ─── LOAD EMAIL FILES ─────────────────────────────────────────
 let allEmails = [];
 
-function loadAllEmailFiles() {
-  const txtFiles = fs.readdirSync(EMAILS_DIR)
-    .filter(f => f.endsWith(".txt") && !f.startsWith("sent_log") && !f.startsWith("report"))
-    .sort();
+function loadAllEmailFiles(specificFile = null, quiet = false) {
+  let targetFile = specificFile || state.overrideQueueFile || null;
+  if (!targetFile && CONFIG.roleQueueOnly !== false) {
+    try {
+      const activeSec = roleSections ? roleSections.getActiveSection() : null;
+      if (activeSec && activeSec.emailFile && fs.existsSync(path.join(EMAILS_DIR, activeSec.emailFile))) {
+        targetFile = activeSec.emailFile;
+      }
+    } catch (_) {}
+  }
+
+  const txtFiles = targetFile 
+    ? [targetFile] 
+    : fs.readdirSync(EMAILS_DIR)
+        .filter(f => f.endsWith(".txt") && !f.startsWith("sent_log") && !f.startsWith("report"))
+        .sort();
 
   if (txtFiles.length === 0) {
-    addLog("❌  No .txt email files found! Create emails.txt or batch1.txt", "error");
+    if (!quiet) addLog("❌  No .txt email files found! Create emails.txt or batch1.txt", "error");
     return [];
   }
-  addLog(`📁  ${txtFiles.length} file(s): ${txtFiles.join(", ")}`);
+  if (!quiet) addLog(`📁  ${txtFiles.length} file(s): ${txtFiles.join(", ")}`);
 
   const sentLog = loadSentLog();
-  const cooldownLog = loadSentLogCooldown();
   const emails = [];
   const seen = new Set();
   let skipped = 0;
 
-  if (CONFIG.resendSentEmails && sentLog.size > 0) {
+  if (!quiet && CONFIG.resendSentEmails && sentLog.size > 0) {
     addLog("⚠️  Resend mode is ON — previously sent emails will be included", "warn");
   }
 
@@ -1792,6 +2001,13 @@ function loadAllEmailFiles() {
 
         const email = safety.normalizedEmail;
         if (seen.has(email)) { skipped++; continue; }
+
+        // ZERO-DUPLICATE SHIELD: Exclude any recipient already contacted (unless explicitly bypassing lock)
+        if (CONFIG.strictZeroDuplicates !== false && !CONFIG.resendSentEmails && isDuplicateEmail(email)) {
+          skipped++;
+          continue;
+        }
+
         seen.add(email);
         emails.push({ email, company, context, source: file });
       }
@@ -1799,24 +2015,24 @@ function loadAllEmailFiles() {
   }
 
   state.skipped = skipped;
-  addLog(`✅  ${emails.length} unique emails ready to send (${skipped} skipped)`);
+  if (!quiet) addLog(`✅  ${emails.length} unique emails ready to send (${skipped} skipped)`);
   return emails;
 }
 
 // ─── PROGRESS ─────────────────────────────────────────────────
-function loadProgress() {
+function loadProgress(silent = false) {
   const today = new Date().toISOString().split("T")[0];
   try {
     if (fs.existsSync(PROGRESS_FILE)) {
       const data = JSON.parse(fs.readFileSync(PROGRESS_FILE, "utf8"));
       if (data.date && data.date !== today) {
-        addLog(`🌅  New day (${today}) detected — resetting daily account limits to 0`, "info");
+        if (!silent) addLog(`🌅  New day (${today}) detected — resetting daily account limits to 0`, "info");
         data.accountIndex = 0;
         data.accountSentCounts = CONFIG.accounts.map(() => 0);
         data.date = today;
         saveProgress(data.lastIndex || 0, data.accountIndex, data.accountSentCounts);
       }
-      addLog(`📂  Progress: resumed from index ${data.lastIndex}`);
+      if (!silent) addLog(`📂  Progress: resumed from index ${data.lastIndex}`);
       return data;
     }
   } catch (e) {}
@@ -1837,6 +2053,15 @@ function saveProgress(index, accountIndex, accountSentCounts) {
 
 function clearProgress() {
   if (fs.existsSync(PROGRESS_FILE)) fs.unlinkSync(PROGRESS_FILE);
+}
+
+function resetProgressIndex() {
+  try {
+    const prev = loadProgress(true);
+    saveProgress(0, prev.accountIndex || 0, prev.accountSentCounts || CONFIG.accounts.map(() => 0));
+  } catch (_) {
+    clearProgress();
+  }
 }
 
 // ─── TRANSPORTER (Connection Pooling) ─────────────────────────
@@ -1869,10 +2094,19 @@ function createTransporter(account) {
 let _cachedAttachment = null;
 let _lastAttachmentPath = null;
 let _lastAttachmentMtime = 0;
-function getMailAttachment() {
-  if (!CONFIG.attachmentEnabled || !CONFIG.attachment) return null;
+function getMailAttachment(customFile = null) {
+  if (!CONFIG.attachmentEnabled) return null;
   try {
-    const absPath = path.resolve(CONFIG.attachment);
+    const activeSec = (typeof getActiveSection === "function") ? getActiveSection() : null;
+    let candidate = customFile || activeSec?.resumeFile || CONFIG.attachment || "./Milin_Chaware_Resume.pdf";
+    let absPath = path.resolve(candidate);
+    if (!fs.existsSync(absPath) && activeSec?.fallbackResume) {
+      const fallbackPath = path.resolve(activeSec.fallbackResume);
+      if (fs.existsSync(fallbackPath)) absPath = fallbackPath;
+    }
+    if (!fs.existsSync(absPath)) {
+      absPath = path.resolve("./Milin_Chaware_Resume.pdf");
+    }
     if (fs.existsSync(absPath)) {
       const stat = fs.statSync(absPath);
       if (_cachedAttachment && _lastAttachmentPath === absPath && _lastAttachmentMtime === stat.mtimeMs) {
@@ -1892,7 +2126,26 @@ function getMailAttachment() {
 }
 
 // ─── SEND ONE EMAIL (with retry & AI personalization & tracking) ──────────
-async function sendOne(transporter, to, company, context = "", jobId = null, attempt = 0, workerId = null) {
+async function sendOne(transporter, to, company, context = "", jobId = null, attempt = 0, workerId = null, options = {}) {
+  const normTo = normalizeEmail(to);
+
+  // ─── ZERO-DUPLICATE PROTECTION SHIELD (Hard Pre-Flight Interceptor) ───
+  if (CONFIG.strictZeroDuplicates !== false && !CONFIG.resendSentEmails && !options?.isFollowup && !options?.inReplyTo && isDuplicateEmail(normTo)) {
+    const details = getDuplicateDetails(normTo);
+    const detailMsg = details ? `already contacted on ${details.date} (${details.company || "Direct"})` : "already contacted";
+    console.warn(`🛡️ [ZeroDuplicateShield] BLOCKED duplicate send to ${normTo} (${detailMsg})`);
+    if (typeof addLog === "function") {
+      addLog(`🛡️ [Duplicate Shield] Blocked duplicate email to ${normTo} (${detailMsg})`, "warn");
+    }
+    return {
+      success: false,
+      error: `Blocked by Zero-Duplicate Shield: ${normTo} ${detailMsg}`,
+      status: "DUPLICATE_ALREADY_SENT",
+      permanent: true,
+      duplicateBlocked: true,
+    };
+  }
+
   const safety = evaluateEmailSafety(to, {
     company,
     workerId,
@@ -1944,11 +2197,41 @@ async function sendOne(transporter, to, company, context = "", jobId = null, att
     }
   }
 
-  const plainText = getPlainText(company, personalization);
-  const htmlContent = getHtmlEmail(company, personalization, jobId);
+  let plainText = getPlainText(company, personalization);
+  let htmlContent = getHtmlEmail(company, personalization, jobId);
+
+  // ResumeAuto v10.0 APEX: Dynamic Spintax processing
+  try {
+    plainText = processSpintax(plainText);
+    if (htmlContent) htmlContent = processSpintax(htmlContent);
+    subject = processSpintax(subject);
+  } catch (_) {}
+
+  // ResumeAuto v10.0 APEX: Pre-send Spam Risk Analysis
+  try {
+    const spamCheck = scoreEmail({
+      subject,
+      html: htmlContent,
+      plainText,
+      fromEmail: CONFIG.accounts[state.accountIndex]?.gmailAddress
+    });
+    if (spamCheck.verdict === "dangerous") {
+      addLog(`⚠️  [SpamScorer] Elevated spam penalty (${spamCheck.score}/100): ${spamCheck.issues.slice(0, 2).join(", ")}`, "warn");
+    }
+  } catch (_) {}
+
+  const activeSec = roleSections ? roleSections.getActiveSection() : null;
+  const fromName = activeSec?.senderName || "Milin Chaware";
+  const defaultFrom = CONFIG.accounts[state.accountIndex]?.gmailAddress || CONFIG.accounts[0]?.gmailAddress || "Milinchaware@gmail.com";
+  const configuredCustom = (activeSec?.senderEmail && activeSec.senderEmail.trim()) || "";
+  const matchedSenderAcc = configuredCustom
+    ? CONFIG.accounts.find(a => a.gmailAddress && a.gmailAddress.toLowerCase() === configuredCustom.toLowerCase())
+    : null;
+  // Use matched authenticated account or valid custom sender (skip leftover test placeholder)
+  const fromAddr = matchedSenderAcc ? matchedSenderAcc.gmailAddress : ((configuredCustom && configuredCustom !== "analyst@targetfirm.org") ? configuredCustom : defaultFrom);
 
   const mailOptions = {
-    from: CONFIG.accounts[state.accountIndex].gmailAddress,
+    from: `"${fromName}" <${fromAddr}>`,
     to,
     subject,
     text: plainText,
@@ -1960,9 +2243,23 @@ async function sendOne(transporter, to, company, context = "", jobId = null, att
   if (attachments) mailOptions.attachments = attachments;
   try {
     const info = await transporter.sendMail(mailOptions);
+    try {
+      const activeAcct = CONFIG.accounts[state.accountIndex]?.gmailAddress;
+      if (activeAcct) recordWarmupSend(activeAcct);
+      recordSendEvent(to, new Date().toISOString());
+      recordFunnelEvent(to, "sent", { company, subject });
+    } catch (_) {}
     return { success: true, messageId: info.messageId, personalization, abSlot, subject };
   } catch (err) {
     const errMsg = err.message || "";
+    try {
+      const bounceCodeMatch = errMsg.match(/\b(550|551|552|553|554|421|450|451|452)\b/);
+      const codeNum = bounceCodeMatch ? parseInt(bounceCodeMatch[1], 10) : (err.responseCode || 0);
+      if (codeNum) {
+        const bounceInfo = classifyBounce(codeNum, errMsg);
+        recordBounce(to, bounceInfo);
+      }
+    } catch (_) {}
     // Smart Rate Limit Guard: only trigger on genuine rate limit or quota errors
     const isRateErr = (
       errMsg.includes("421") ||
@@ -1978,6 +2275,21 @@ async function sendOne(transporter, to, company, context = "", jobId = null, att
       addLog(`🔄  Rate limit detected on ${CONFIG.accounts[state.accountIndex]?.gmailAddress || "current account"} — forcing account rotation`, "warn");
       state.accountSentCount[state.accountIndex] = CONFIG.dailyLimitPerAccount;
       return { success: false, error: errMsg, rateLimit: true };
+    }
+
+    // Auth / Credential failure (535 BadCredentials) — DO NOT RETRY, warn user immediately
+    const isAuthErr = (
+      errMsg.includes("535") ||
+      errMsg.includes("BadCredentials") ||
+      errMsg.includes("Username and Password not accepted") ||
+      errMsg.includes("Invalid login") ||
+      errMsg.includes("EAUTH")
+    );
+    if (isAuthErr) {
+      addLog(`🔐  Gmail Auth Error on ${CONFIG.accounts[state.accountIndex]?.gmailAddress || "account"}: Invalid App Password (535-5.7.8). Update GMAIL_APP_PASSWORD in .env!`, "error");
+      state.authBlocked = true;
+      state.paused = true;
+      return { success: false, error: errMsg, permanent: true, authError: true };
     }
 
     // Permanent recipient errors (bad syntax, user doesn't exist, rejected address) — DO NOT RETRY
@@ -2003,7 +2315,7 @@ async function sendOne(transporter, to, company, context = "", jobId = null, att
       state.retried++;
       addLog(`🔄  Retry ${attempt + 1}/${CONFIG.maxRetries - 1} for ${to}`, "warn");
       await sleep(CONFIG.retryDelay);
-      return sendOne(transporter, to, company, context, jobId, attempt + 1, workerId);
+      return sendOne(transporter, to, company, context, jobId, attempt + 1, workerId, options);
     }
     return { success: false, error: errMsg, permanent: isPermanentErr };
   }
@@ -2059,6 +2371,11 @@ function startAutopilotSupervisor() {
     // Inside active sending window!
     state.autopilotStatus = CONFIG.onlySendInBusinessHours ? "Active — Peak Recruiter Window" : "Active — 24/7 Unrestricted Mode";
 
+    if (state.authBlocked) {
+      state.autopilotStatus = "Paused — Fix Gmail App Password in .env";
+      return;
+    }
+
     if (state.running && state.paused) {
       state.paused = false;
       addLog(CONFIG.onlySendInBusinessHours ? "☀️ [Autopilot] Peak recruiter window arrived! Resuming outreach campaign..." : "☀️ [Autopilot] Sending window active! Resuming outreach campaign...", "success");
@@ -2066,11 +2383,28 @@ function startAutopilotSupervisor() {
     }
 
     if (!state.running) {
-      const unsent = loadAllEmailFiles();
+      let curSig = `${state.overrideQueueFile || ""}|${CONFIG.roleQueueOnly}|${CONFIG.resendSentEmails}|${CONFIG.skipPersonalGmail}|${CONFIG.strictZeroDuplicates}|${loadSentLog().size}`;
+      try {
+        const activeSec = roleSections ? roleSections.getActiveSection() : null;
+        if (activeSec && activeSec.emailFile) {
+          const fp = path.join(EMAILS_DIR, activeSec.emailFile);
+          if (fs.existsSync(fp)) {
+            const st = fs.statSync(fp);
+            curSig += `|${activeSec.id}:${activeSec.emailFile}:${st.mtimeMs}:${st.size}`;
+          }
+        }
+      } catch (_) {}
+      if (curSig === _autopilotLastSig) {
+        state.autopilotStatus = "Idle — All Queue Leads Sent";
+        return;
+      }
+      const unsent = loadAllEmailFiles(null, true);
       if (unsent.length > 0) {
+        _autopilotLastSig = "";
         addLog(`🤖 [Autopilot] Recruiter window active! Auto-starting campaign for ${unsent.length} pending corporate leads...`, "success");
         sendEmails().catch(e => addLog(`[Autopilot Error] ${e.message}`, "error"));
       } else {
+        _autopilotLastSig = curSig;
         state.autopilotStatus = "Idle — All Queue Leads Sent";
       }
     }
@@ -2097,26 +2431,35 @@ function startDripSupervisor() {
 }
 
 // ─── MAIN SEND LOOP ───────────────────────────────────────────
-async function sendEmails() {
+async function sendEmails(specificFile = null) {
+  if (specificFile) state.overrideQueueFile = specificFile;
+  state.authBlocked = false;
   state.running = true;
   state.startTime = Date.now();
   state.completionReady = false;
   state.sent = 0; state.failed = 0; state.skipped = 0; state.retried = 0;
 
-  allEmails = loadAllEmailFiles();
+  allEmails = loadAllEmailFiles(specificFile || state.overrideQueueFile || null);
   state.total = allEmails.length;
   state.remainingEmails = allEmails.length;
 
   const progress = loadProgress();
-  let globalIndex = progress.lastIndex;
+  let globalIndex = progress.lastIndex || 0;
+  // Since loadAllEmailFiles() already filters out sent_log when resendSentEmails is off,
+  // never let a stale progress index >= allEmails.length silently block a freshly loaded queue.
+  if (allEmails.length > 0 && globalIndex >= allEmails.length) {
+    addLog(`🔄  Resetting stale queue index (${globalIndex} -> 0) for ${allEmails.length} ready leads`, "info");
+    globalIndex = 0;
+  }
   state.accountIndex = Math.min(progress.accountIndex || 0, CONFIG.accounts.length - 1);
   state.accountSentCount = (progress.accountSentCounts && progress.accountSentCounts.length === CONFIG.accounts.length)
     ? progress.accountSentCounts
     : CONFIG.accounts.map(() => 0);
 
-  if (allEmails.length === 0 || globalIndex >= allEmails.length) {
+  if (allEmails.length === 0) {
     addLog("✅  All emails already sent!", "success");
-    clearProgress();
+    resetProgressIndex();
+    state.overrideQueueFile = null;
     state.running = false;
     state.completionReady = true;
     return;
@@ -2179,7 +2522,12 @@ async function sendEmails() {
         state.accountIndex = accIdx;
       }
 
-      const activeAccount = CONFIG.accounts[accIdx];
+      let activeAccount = CONFIG.accounts[accIdx];
+      const activeSec = roleSections ? roleSections.getActiveSection() : null;
+      if (activeSec && activeSec.senderEmail) {
+        const matched = CONFIG.accounts.find(a => a.gmailAddress && a.gmailAddress.toLowerCase() === activeSec.senderEmail.toLowerCase());
+        if (matched) activeAccount = matched;
+      }
       const activeTransporter = createTransporter(activeAccount);
 
       const { email, company, context } = allEmails[myIndex];
@@ -2208,6 +2556,24 @@ async function sendEmails() {
           status: "WARN",
           message: `Safety check skipped ${email}: ${safety.reason}`,
           metadata: { email, status: safety.status, reason: safety.reason }
+        });
+        saveProgress(myIndex + 1, accIdx, state.accountSentCount);
+        continue;
+      }
+
+      // ─── ZERO-DUPLICATE SHIELD: Worker-level pre-emption ─────────────
+      if (CONFIG.strictZeroDuplicates !== false && !CONFIG.resendSentEmails && isDuplicateEmail(safety.normalizedEmail || email)) {
+        releaseSendLock(safety.normalizedEmail);
+        state.skipped++;
+        const details = getDuplicateDetails(safety.normalizedEmail || email);
+        const detailMsg = details ? `already contacted on ${details.date} (${details.company || "Direct"})` : "already contacted";
+        addLog(`🛡️ [ZeroDuplicateShield] ${num} ${email} — Skipped: ${detailMsg}`, "warn");
+        logActivity({
+          eventType: "DUPLICATE_BLOCKED",
+          entity: "Email",
+          status: "WARN",
+          message: `ZeroDuplicateShield blocked ${email}: ${detailMsg}`,
+          metadata: { email, reason: detailMsg }
         });
         saveProgress(myIndex + 1, accIdx, state.accountSentCount);
         continue;
@@ -2273,6 +2639,13 @@ async function sendEmails() {
         result = await sendOne(activeTransporter, email, company, context, jobId, 0, `worker-${workerId}`);
       } finally {
         releaseSendLock(safety.normalizedEmail);
+      }
+
+      if (result.duplicateBlocked) {
+        state.skipped++;
+        addLog(`🛡️ [ZeroDuplicateShield] ${num} ${email} — Skipped: duplicate intercepted`, "warn");
+        saveProgress(myIndex + 1, accIdx, state.accountSentCount);
+        continue;
       }
 
       if (result.success) {
@@ -2342,6 +2715,11 @@ async function sendEmails() {
         trackDomainResult(email, false); // v7.0
         trackAccountResult(activeAccount.gmailAddress, false, result.error); // v7.0
         addLog(`❌  ${num} ${email} — Failed: ${result.error}`, "error");
+        if (result.authError) {
+          stopping = true;
+          saveProgress(myIndex, accIdx, state.accountSentCount);
+          break;
+        }
         if (result.rateLimit || (result.error && (result.error.includes("Daily") || result.error.includes("limit") || result.error.includes("quota")))) {
           state.accountSentCount[accIdx] = CONFIG.dailyLimitPerAccount;
           continue;
@@ -2386,14 +2764,65 @@ async function sendEmails() {
 
   state.running = false;
   state.completionReady = true;
+  state.overrideQueueFile = null;
   addLog(`🎉  Done! Sent: ${state.sent} | Failed: ${state.failed} | Total: ${state.total}`, "success");
-  if (globalIndex >= allEmails.length) clearProgress();
+  if (nextQueueIndex >= allEmails.length && !stopping) resetProgressIndex();
 }
 
 // ─── DASHBOARD ────────────────────────────────────────────────
 function startDashboard() {
   const app = express();
   app.use(express.json({ limit: "10mb" }));
+
+  // Lightweight Gzip Compression for JSON payloads >= 1KB when client supports gzip
+  app.use((req, res, next) => {
+    const acceptEnc = String(req.headers["accept-encoding"] || "");
+    if (!/\bgzip\b/i.test(acceptEnc)) return next();
+    const origJson = res.json.bind(res);
+    res.json = (data) => {
+      try {
+        const jsonStr = JSON.stringify(data);
+        if (!jsonStr || jsonStr.length < 1024) return origJson(data);
+        zlib.gzip(Buffer.from(jsonStr, "utf8"), { level: 6 }, (err, compressed) => {
+          if (err || res.headersSent) return origJson(data);
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.removeHeader("Content-Length");
+          res.status(res.statusCode || 200).send(compressed);
+        });
+        return res;
+      } catch (_) {
+        return origJson(data);
+      }
+    };
+    next();
+  });
+
+  // In-memory pre-compressed index.html cache keyed by mtimeMs + size
+  let _indexHtmlCache = null;
+  function getCachedIndexHtml() {
+    const indexPath = path.join(__dirname, "index.html");
+    if (!fs.existsSync(indexPath)) return null;
+    try {
+      const st = fs.statSync(indexPath);
+      if (_indexHtmlCache && _indexHtmlCache.mtimeMs === st.mtimeMs && _indexHtmlCache.size === st.size) {
+        return _indexHtmlCache;
+      }
+      const rawBuf = fs.readFileSync(indexPath);
+      const gzipBuf = zlib.gzipSync(rawBuf, { level: 6 });
+      _indexHtmlCache = { mtimeMs: st.mtimeMs, size: st.size, rawBuf, gzipBuf };
+      return _indexHtmlCache;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  app.use(express.static(path.join(__dirname, "public"), {
+    setHeaders: (res) => {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    }
+  }));
 
   // MAIN DASHBOARD & SPA ROUTES
   const SPA_ROUTES = [
@@ -2410,12 +2839,26 @@ function startDashboard() {
     "/recruiters",
     "/interviews",
     "/matching",
-    "/activity"
+    "/activity",
+    "/mailstore",
+    "/ai"
   ];
   SPA_ROUTES.forEach(route => {
     app.get(route, (req, res) => {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
-      res.send(DASHBOARD_HTML);
+      const cachedHtml = getCachedIndexHtml();
+      if (cachedHtml) {
+        const acceptEnc = String(req.headers["accept-encoding"] || "");
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        if (/\bgzip\b/i.test(acceptEnc)) {
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          return res.send(cachedHtml.gzipBuf);
+        }
+        return res.send(cachedHtml.rawBuf);
+      } else {
+        res.send(DASHBOARD_HTML);
+      }
     });
   });
 
@@ -2445,6 +2888,8 @@ function startDashboard() {
       autoPersonalize: CONFIG.autoPersonalizeLeads !== false,
       autoDrip: CONFIG.autoDripFollowup !== false,
       autoBlockedDeadDomains: _inFlightBlockedCount,
+      strictZeroDuplicates: CONFIG.strictZeroDuplicates !== false,
+      zeroDuplicateStats: getDuplicateShieldStats(),
     });
   });
 
@@ -2461,8 +2906,10 @@ function startDashboard() {
 
     if (action === "start_and_lock" || action === "send_and_lock") {
       state.paused = false;
+      state.overrideQueueFile = null;
       CONFIG.resendSentEmails = false;
       saveSettings(CONFIG);
+      resetProgressIndex();
       allEmails = loadAllEmailFiles();
       state.total = allEmails.length;
       state.remainingEmails = Math.max(0, state.total - state.sent);
@@ -2475,8 +2922,10 @@ function startDashboard() {
 
     if (action === "start_bypass_lock" || action === "send_all") {
       state.paused = false;
+      state.overrideQueueFile = null;
       CONFIG.resendSentEmails = true;
       saveSettings(CONFIG);
+      resetProgressIndex();
       allEmails = loadAllEmailFiles();
       state.total = allEmails.length;
       state.remainingEmails = Math.max(0, state.total - state.sent);
@@ -2509,6 +2958,7 @@ function startDashboard() {
 
     if (action === "resume" || action === "start") {
       state.paused = false;
+      if (!state.running) resetProgressIndex();
       allEmails = loadAllEmailFiles();
       state.total = allEmails.length;
       state.remainingEmails = Math.max(0, state.total - state.sent);
@@ -2838,6 +3288,20 @@ function startDashboard() {
     }
 
     const normalizedEmail = safety.normalizedEmail;
+
+    // ─── ZERO-DUPLICATE PROTECTION SHIELD (Direct Send Check) ─────
+    if (CONFIG.strictZeroDuplicates !== false && isDuplicateEmail(normalizedEmail)) {
+      releaseSendLock(normalizedEmail);
+      const details = getDuplicateDetails(normalizedEmail);
+      const detailMsg = details ? `already contacted on ${details.date} (${details.company || "Direct"})` : "already contacted";
+      addLog(`🛡️ [Direct Send Blocked] ${normalizedEmail} — ZeroDuplicateShield: ${detailMsg}`, "warn");
+      return res.status(409).json({
+        ok: false,
+        error: `Zero-Duplicate Shield: ${normalizedEmail} has ${detailMsg}. Double mailing is blocked.`,
+        duplicateBlocked: true,
+      });
+    }
+
     const acc = CONFIG.accounts[state.accountIndex % CONFIG.accounts.length];
     try {
       const transporter = createTransporter(acc);
@@ -2889,18 +3353,40 @@ function startDashboard() {
     }
   });
 
-  // EMAIL LIST FILES
+  // EMAIL LIST FILES (mtime + size cached for instant UI switching)
   app.get("/api/emails", (req, res) => {
     const txtFiles = fs.readdirSync(EMAILS_DIR)
       .filter(f => f.endsWith(".txt") && !f.startsWith("sent_log") && !f.startsWith("report"))
       .sort();
-    const files = txtFiles.map(f => {
-      const content = fs.readFileSync(path.join(EMAILS_DIR, f), "utf8");
-      const count = content.split("\n").filter(l => l.trim() && !l.startsWith("#") && l.includes("@")).length;
-      return { name: f, content, count };
+    const sigParts = [];
+    const statsList = txtFiles.map(f => {
+      const fp = path.join(EMAILS_DIR, f);
+      try {
+        const st = fs.statSync(fp);
+        sigParts.push(`${f}:${st.mtimeMs}:${st.size}`);
+        return { name: f, fp, mtimeMs: st.mtimeMs, size: st.size };
+      } catch (_) {
+        return { name: f, fp, mtimeMs: 0, size: 0 };
+      }
     });
     const sentCount = loadSentLogData().entries.length;
-    res.json({ files, sentCount });
+    const cacheSig = sigParts.join("|") + `#${sentCount}`;
+    if (_apiEmailsCache && _apiEmailsCache.sig === cacheSig) {
+      return res.json(_apiEmailsCache.payload);
+    }
+    const files = statsList.map(info => {
+      const content = fs.readFileSync(info.fp, "utf8");
+      let count = 0;
+      const lines = content.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i].trim();
+        if (l && !l.startsWith("#") && l.includes("@")) count++;
+      }
+      return { name: info.name, content, count };
+    });
+    const payload = { files, sentCount };
+    _apiEmailsCache = { sig: cacheSig, payload };
+    res.json(payload);
   });
 
   app.post("/api/emails/save", (req, res) => {
@@ -2911,6 +3397,8 @@ function startDashboard() {
         safeName === "sent_log.txt" || safeName === "report.txt")
       return res.status(400).json({ error: "Invalid filename" });
     fs.writeFileSync(path.join(EMAILS_DIR, safeName), content || "");
+    _apiEmailsCache = null;
+    _autopilotLastSig = "";
     addLog(`📧  Email list saved: ${safeName}`, "info");
     res.json({ ok: true, filename: safeName });
   });
@@ -2923,6 +3411,8 @@ function startDashboard() {
     const nextNum = nums.length > 0 ? Math.max(...nums) + 1 : 1;
     const filename = `batch${nextNum}.txt`;
     fs.writeFileSync(path.join(EMAILS_DIR, filename), content || "");
+    _apiEmailsCache = null;
+    _autopilotLastSig = "";
     addLog(`📁  New batch file: ${filename}`, "success");
     res.json({ ok: true, filename });
   });
@@ -3090,6 +3580,7 @@ function startDashboard() {
       autoVerifyMxOnSend: CONFIG.autoVerifyMxOnSend !== false,
       autoPersonalizeLeads: CONFIG.autoPersonalizeLeads !== false,
       autoDripIntervalMinutes: CONFIG.autoDripIntervalMinutes || 30,
+      strictZeroDuplicates: CONFIG.strictZeroDuplicates !== false,
       accountCount: CONFIG.accounts.length,
       accounts: CONFIG.accounts.map(a => ({ gmailAddress: a.gmailAddress })),
     });
@@ -3103,12 +3594,13 @@ function startDashboard() {
       "businessEndHour", "skipWeekends", "webhookUrl", "enableWebhookAlerts",
       "enableHumanJitter", "geminiApiKey", "telegramBotToken", "telegramChatId",
       "trackingBaseUrl", "autoDripFollowup", "autoImapPoll", "aiSubjectRotation", "skipPersonalGmail",
-      "autopilot", "autoVerifyMxOnSend", "autoPersonalizeLeads", "autoDripIntervalMinutes"
+      "autopilot", "autoVerifyMxOnSend", "autoPersonalizeLeads", "autoDripIntervalMinutes",
+      "strictZeroDuplicates"
     ];
     const update = {};
     allowed.forEach(k => { if (req.body[k] !== undefined) update[k] = req.body[k]; });
     saveSettings(update);
-    if (update.skipPersonalGmail !== undefined || update.resendSentEmails !== undefined) {
+    if (update.skipPersonalGmail !== undefined || update.resendSentEmails !== undefined || update.strictZeroDuplicates !== undefined) {
       allEmails = loadAllEmailFiles();
       state.total = allEmails.length;
       state.remainingEmails = Math.max(0, state.total - state.sent);
@@ -3119,6 +3611,14 @@ function startDashboard() {
     }
     addLog("⚙️  Settings updated", "info");
     res.json({ ok: true });
+  });
+
+  // ZERO-DUPLICATE SHIELD STATS API
+  app.get("/api/shield/stats", (req, res) => {
+    res.json({
+      ok: true,
+      stats: getDuplicateShieldStats(),
+    });
   });
 
   app.post("/api/test-smtp", async (req, res) => {
@@ -3896,6 +4396,494 @@ function startDashboard() {
     }
 
     res.json({ ok: true, count: leads.length, leads });
+  });
+
+  // ─── 6b. ULTRA ADVANCED EMAIL AUDIT & MAIL STORE ENDPOINTS ──────
+  app.get("/api/email-check", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const rawQuery = (req.query.email || "").trim().toLowerCase();
+    const query = rawQuery.replace(/^[<"']+|[>"',]+$/g, "");
+
+    const totalSent = sentLogCache.getTotalCount();
+    let totalRecruiters = 0;
+    try { totalRecruiters = loadRecruiters().length; } catch(e){}
+    let totalQueue = 0;
+    const emailsFilePath = path.join(EMAILS_DIR, "emails.txt");
+    if (fs.existsSync(emailsFilePath)) {
+      try {
+        totalQueue = fs.readFileSync(emailsFilePath, "utf8").split("\n").filter(l => l.trim() && !l.trim().startsWith("#")).length;
+      } catch(e){}
+    }
+
+    if (!query) {
+      return res.json({
+        ok: true,
+        sent: false,
+        records: [],
+        jobMatches: [],
+        domainColleagues: [],
+        totalSent,
+        totalRecruiters,
+        totalQueue,
+        verdict: "IDLE",
+        verdictText: "Enter an email to run deep deliverability audit",
+        verdictColor: "gray"
+      });
+    }
+
+    // Instant O(1) Sent Log Lookups from Memory
+    const records = sentLogCache.getRecords(query);
+
+    // Check JOBS table for rich context
+    const jobMatches = JOBS.filter(j =>
+      (j.email || "").toLowerCase().trim() === query ||
+      ((j.email || "").toLowerCase().includes(query) && query.length > 4)
+    ).map(j => ({
+      email: j.email,
+      company: j.company || "—",
+      role: j.role || "—",
+      status: j.status || "sent",
+      sentAt: j.sentAt || j.updatedAt || "—",
+      opened: j.opened || false,
+      openedCount: j.openedCount || 0,
+      resumeClicked: j.resumeClicked || false,
+      source: "jobs",
+    }));
+
+    // Recruiter profile check
+    let recruiterProfile = null;
+    try {
+      const recList = loadRecruiters();
+      recruiterProfile = recList.find(r => (r.email || "").toLowerCase().trim() === query) || null;
+    } catch(e){}
+
+    // Domain colleague analysis via Inverted Index
+    let domain = "";
+    let domainColleagues = [];
+    const genericDomains = ["gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "proton.me", "protonmail.com"];
+    const isPersonal = genericDomains.some(gd => query.endsWith("@" + gd));
+
+    if (query.includes("@")) {
+      domain = query.split("@")[1].toLowerCase().trim();
+      if (domain && !genericDomains.includes(domain)) {
+        domainColleagues = sentLogCache.getDomainColleagues(domain, query);
+      }
+    }
+
+    // Suppression / Blocked check
+    let isBlocked = false;
+    let blockedReason = "";
+    try {
+      const bData = loadBlockedDomains();
+      const bList = [...(bData.customBlocked || []), ...(bData.disposable || [])].map(x => x.toLowerCase().replace(/^@/, ''));
+      if (domain && bList.includes(domain)) {
+        isBlocked = true;
+        blockedReason = "Domain is blacklisted / disposable";
+      }
+    } catch(e){}
+    try {
+      const supp = isSuppressed(query);
+      if (supp && supp.suppressed) {
+        isBlocked = true;
+        blockedReason = supp.reason || "Email or domain is on suppression / opt-out list";
+      }
+    } catch(e){}
+
+    // Active Queue check
+    let isQueued = false;
+    if (fs.existsSync(emailsFilePath)) {
+      try {
+        const qContent = fs.readFileSync(emailsFilePath, "utf8").toLowerCase();
+        if (qContent.includes(query)) isQueued = true;
+      } catch(e){}
+    }
+
+    const isSent = records.length > 0 || jobMatches.length > 0;
+    let verdict = "FRESH";
+    let verdictText = "100% Fresh Lead — Never contacted before. Safe to email!";
+    let verdictColor = "green";
+    let canSendSafely = true;
+
+    if (isBlocked) {
+      verdict = "BLOCKED";
+      verdictText = "Blocked: " + blockedReason;
+      verdictColor = "red";
+      canSendSafely = false;
+    } else if (isSent) {
+      verdict = "ALREADY_SENT";
+      const lastRec = records[records.length - 1];
+      const lastDate = lastRec?.date || jobMatches[0]?.sentAt || "earlier";
+      const daysText = lastRec?.daysAgo != null ? " (" + lastRec.daysAgo + " days ago)" : "";
+      verdictText = "Already Contacted on " + lastDate + daysText + "! Duplicate Protection Active.";
+      verdictColor = "red";
+      canSendSafely = false;
+    } else if (isQueued) {
+      verdict = "QUEUED";
+      verdictText = "Already pending in active emails.txt queue for next dispatch.";
+      verdictColor = "blue";
+      canSendSafely = false;
+    } else if (domainColleagues.length > 0) {
+      verdict = "SAME_DOMAIN_CONTACTED";
+      verdictText = "Fresh address, but you previously contacted " + domainColleagues.length + " other colleague(s) at @" + domain + ".";
+      verdictColor = "yellow";
+      canSendSafely = true;
+    }
+
+    // Lead Quality Score Matrix (0 - 100)
+    let qualityScore = 0;
+    if (isBlocked) {
+      qualityScore = 0;
+    } else {
+      if (!isPersonal) qualityScore += 30; else qualityScore += 10;
+      if (verdict === "FRESH") qualityScore += 35;
+      else if (verdict === "SAME_DOMAIN_CONTACTED") qualityScore += 20;
+      if (!domainColleagues.length) qualityScore += 15; else qualityScore += 5;
+      if (!isBlocked && domain) qualityScore += 20;
+    }
+    qualityScore = Math.min(100, Math.max(0, qualityScore));
+
+    let qualityGrade = "A";
+    let qualityBadge = "High Priority Lead";
+    if (qualityScore >= 90) { qualityGrade = "A+"; qualityBadge = "Tier-1 Elite Corporate Lead"; }
+    else if (qualityScore >= 75) { qualityGrade = "A"; qualityBadge = "Premium Corporate Lead"; }
+    else if (qualityScore >= 60) { qualityGrade = "B"; qualityBadge = "Moderate Priority"; }
+    else { qualityGrade = "C"; qualityBadge = "Standard Target"; }
+
+    // MX Provider Telemetry
+    let mxProvider = "Corporate Mail Gateway";
+    if (domain) {
+      if (domain.includes("google") || domain.includes("gmail") || domain.includes("alphabet")) mxProvider = "Google Workspace Enterprise";
+      else if (domain.includes("microsoft") || domain.includes("outlook") || domain.includes("live")) mxProvider = "Microsoft 365 Exchange";
+      else if (domain.includes("amazon") || domain.includes("aws")) mxProvider = "Amazon WorkMail / SES";
+      else if (domain.includes("apple")) mxProvider = "Apple Corporate Mail";
+      else mxProvider = "Verified Corporate Domain (@" + domain + ")";
+    }
+
+    // Hiring Signal (Jobs & Apps at Company)
+    const companyName = recruiterProfile?.company || (domain ? domain.split(".")[0].toUpperCase() : "Target Company");
+    const companyJobsCount = JOBS.filter(j => (j.company || "").toLowerCase().includes(companyName.toLowerCase())).length;
+
+    // AI Tailored Cold Pitch Preview
+    const suggestedPitch = {
+      subject: "Senior Python Backend Developer (FastAPI, Django, PostgreSQL) — Immediate Joiner <> " + companyName,
+      body: "Hi " + (recruiterProfile?.name ? recruiterProfile.name : "Hiring Team at " + companyName) + ",\n\nI came across your technical openings at " + companyName + " and wanted to reach out directly.\n\nWith 4+ years of production experience scaling backend architectures in Python, FastAPI, Django DRF, and PostgreSQL (achieved 40% query latency optimization), I build high-concurrency systems that handle millions of requests reliably.\n\n• 15+ Production APIs built with FastAPI & Django DRF\n• Scaled asynchronous background processing using Celery & Redis\n• Query Optimization: 40% faster response times with PostgreSQL indexing\n• Data & AI Pipelines: 2M+ records/day processed with Pandas & NumPy\n\nI am available as an Immediate Joiner and would appreciate 10 minutes to discuss how my skill set can accelerate " + companyName + "'s roadmap.\n\nBest regards,\nMilin Chaware\nPhone: 7620369988 | Email: milinchaware24@gmail.com"
+    };
+
+    res.json({
+      ok: true,
+      query,
+      domain,
+      sent: isSent,
+      verdict,
+      verdictText,
+      verdictColor,
+      canSendSafely,
+      qualityScore,
+      qualityGrade,
+      qualityBadge,
+      mxProvider,
+      hiringSignal: { companyJobsCount, isCorporate: !isPersonal },
+      suggestedPitch,
+      records,
+      jobMatches,
+      recruiterProfile,
+      domainColleagues: domainColleagues.slice(0, 10),
+      domainColleaguesCount: domainColleagues.length,
+      isQueued,
+      isBlocked,
+      blockedReason,
+      totalSent,
+      totalRecruiters,
+      totalQueue
+    });
+  });
+
+  // ─── 6c. BATCH EMAIL ANALYSIS (Ultra High-Speed In-Memory) ─────
+  app.post("/api/email-analysis/batch", (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const { text, emails } = req.body || {};
+    let rawList = [];
+
+    if (Array.isArray(emails)) {
+      rawList = emails;
+    } else if (typeof text === "string") {
+      const found = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+      rawList = found;
+    }
+
+    const uniqueMap = new Map();
+    rawList.forEach(item => {
+      const e = (item || "").toLowerCase().trim().replace(/^[<"']+|[>"',]+$/g, "");
+      if (e && e.includes("@")) {
+        uniqueMap.set(e, true);
+      }
+    });
+    const parsedEmails = Array.from(uniqueMap.keys());
+
+    const jobMap = new Map();
+    JOBS.forEach(j => {
+      if (j.email) jobMap.set(j.email.toLowerCase().trim(), j);
+    });
+
+    let blockedDomainsList = [];
+    try {
+      const bData = loadBlockedDomains();
+      blockedDomainsList = [...(bData.customBlocked || []), ...(bData.disposable || [])].map(x => x.toLowerCase().replace(/^@/, ''));
+    } catch(e){}
+
+    let queuedEmails = [];
+    const emailsFilePath = path.join(EMAILS_DIR, "emails.txt");
+    if (fs.existsSync(emailsFilePath)) {
+      try {
+        queuedEmails = fs.readFileSync(emailsFilePath, "utf8").toLowerCase().split("\n").map(l => l.trim()).filter(Boolean);
+      } catch(e){}
+    }
+
+    let freshCount = 0;
+    let alreadySentCount = 0;
+    let colleagueCount = 0;
+    let blockedCount = 0;
+    let queuedCount = 0;
+
+    const genericDomains = ["gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com"];
+
+    const results = parsedEmails.map(email => {
+      const domain = email.split("@")[1] || "";
+      const sentRecords = sentLogCache.getRecords(email);
+      const jobRecord = jobMap.get(email);
+      let isBlocked = blockedDomainsList.includes(domain);
+      try {
+        if (!isBlocked) {
+          const supp = isSuppressed(email);
+          if (supp && supp.suppressed) isBlocked = true;
+        }
+      } catch(e){}
+
+      const isQueued = queuedEmails.includes(email);
+      const isSent = Boolean(sentRecords.length > 0 || jobRecord);
+
+      let status = "FRESH";
+      let statusText = "Fresh & Safe";
+      let statusColor = "green";
+      let lastDate = "—";
+      let canSend = true;
+
+      if (isBlocked) {
+        status = "BLOCKED";
+        statusText = "Suppressed / Blocked";
+        statusColor = "red";
+        canSend = false;
+        blockedCount++;
+      } else if (isSent) {
+        status = "ALREADY_SENT";
+        lastDate = sentRecords[sentRecords.length - 1]?.date || jobRecord?.sentAt || "Earlier";
+        statusText = "Already Sent (" + lastDate + ")";
+        statusColor = "red";
+        canSend = false;
+        alreadySentCount++;
+      } else if (isQueued) {
+        status = "QUEUED";
+        statusText = "In Queue (emails.txt)";
+        statusColor = "blue";
+        canSend = false;
+        queuedCount++;
+      } else {
+        const colleagues = (!genericDomains.includes(domain)) ? sentLogCache.getDomainColleagues(domain, email) : [];
+        if (colleagues.length > 0) {
+          status = "COLLEAGUE_CONTACTED";
+          statusText = "Colleague @" + domain + " Contacted";
+          statusColor = "yellow";
+          canSend = true;
+          colleagueCount++;
+        } else {
+          freshCount++;
+        }
+      }
+
+      // Quality Score for batch lead
+      const isCorp = !genericDomains.includes(domain);
+      let quality = isCorp ? 30 : 10;
+      if (status === "FRESH") quality += 50;
+      else if (status === "COLLEAGUE_CONTACTED") quality += 30;
+      quality = Math.min(100, quality);
+
+      return {
+        email,
+        domain,
+        status,
+        statusText,
+        statusColor,
+        canSend,
+        lastDate,
+        qualityScore: quality,
+        company: jobRecord?.company || (domain ? domain.split(".")[0].toUpperCase() : "Company")
+      };
+    });
+
+    res.json({
+      ok: true,
+      total: parsedEmails.length,
+      freshCount,
+      alreadySentCount,
+      colleagueCount,
+      blockedCount,
+      queuedCount,
+      results
+    });
+  });
+
+  // ─── 6d. MAIL STORE SAVE (Save Fresh Leads / Add to Queue) ──────
+  app.post("/api/mail-store/save", (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const { emails, leads, destination, strictDedup = true, forceStore = false } = req.body || {};
+
+    let targetLeads = [];
+    if (Array.isArray(leads) && leads.length > 0) {
+      targetLeads = leads;
+    } else if (Array.isArray(emails)) {
+      targetLeads = emails.map(e => ({
+        email: (e || "").trim(),
+        name: (e || "").split("@")[0].replace(/[._-]/g, " "),
+        company: (e || "").split("@")[1] ? (e || "").split("@")[1].split(".")[0] : "Target Company",
+        role: "Recruiter / Talent Partner",
+        notes: "Imported via Mail Store & Sent Intelligence"
+      }));
+    }
+
+    if (targetLeads.length === 0) {
+      return res.status(400).json({ ok: false, error: "No valid emails or leads provided" });
+    }
+
+    let storedCount = 0;
+    let skippedCount = 0;
+    const skippedEmails = [];
+    const validFreshLeads = [];
+
+    targetLeads.forEach(lead => {
+      const email = (lead.email || "").toLowerCase().trim();
+      if (!email || !email.includes("@")) {
+        skippedCount++;
+        return;
+      }
+      if (strictDedup && !forceStore && sentLogCache.hasSent(email)) {
+        skippedCount++;
+        skippedEmails.push(email);
+        return;
+      }
+      validFreshLeads.push({
+        ...lead,
+        email,
+        company: lead.company || (email.split("@")[1] ? email.split("@")[1].split(".")[0] : "Company"),
+        name: lead.name || email.split("@")[0],
+        status: "new",
+        source: "mail_store",
+        createdAt: new Date().toISOString()
+      });
+      storedCount++;
+    });
+
+    // Save to recruiters store
+    let totalRecruiters = 0;
+    if (destination === "recruiters" || destination === "both" || !destination) {
+      validFreshLeads.forEach(vl => {
+        upsertRecruiter({
+          name: vl.name,
+          company: vl.company,
+          email: vl.email,
+          role: vl.role || "Talent Partner",
+          phone: vl.phone || "",
+          notes: vl.notes || "Imported to Mail Store",
+          status: "active",
+          tags: ["mail_store", "leads"]
+        });
+      });
+      try { totalRecruiters = loadRecruiters().length; } catch(e){}
+    }
+
+    // Save to emails.txt queue
+    let totalQueue = 0;
+    const emailsFilePath = path.join(EMAILS_DIR, "emails.txt");
+    if (destination === "queue" || destination === "both") {
+      let currentEmails = [];
+      if (fs.existsSync(emailsFilePath)) {
+        currentEmails = fs.readFileSync(emailsFilePath, "utf8").split("\n").map(l => l.trim()).filter(Boolean);
+      }
+      const queueSet = new Set(currentEmails.map(e => e.toLowerCase()));
+      const toAppend = [];
+      validFreshLeads.forEach(vl => {
+        if (!queueSet.has(vl.email)) {
+          toAppend.push(vl.email);
+          queueSet.add(vl.email);
+        }
+      });
+      if (toAppend.length > 0) {
+        fs.appendFileSync(emailsFilePath, (currentEmails.length ? "\n" : "") + toAppend.join("\n") + "\n", "utf8");
+      }
+      totalQueue = queueSet.size;
+    }
+
+    addLog("💾 Mail Store: Stored " + storedCount + " leads (Protected against " + skippedCount + " duplicates/sent)", "success");
+
+    res.json({
+      ok: true,
+      storedCount,
+      skippedCount,
+      skippedEmails,
+      totalRecruiters,
+      totalQueue,
+      message: "Successfully processed " + storedCount + " lead(s). Filtered " + skippedCount + " duplicate/sent record(s)."
+    });
+  });
+
+  // ─── 6e. INSTANT COLD PITCH GENERATOR ENDPOINT ─────────────────
+  app.post("/api/mail-store/generate-pitch", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const { company = "Target Company", role = "Senior Python Backend Developer", jobDescription = "" } = req.body || {};
+    try {
+      const pitch = await generateTailoredPitch(jobDescription, company, role);
+      res.json(pitch);
+    } catch(e) {
+      res.status(500).json({ ok: false, error: e.message });
+    }
+  });
+
+  // ─── 6f. EMAIL HISTORY LOOKUP (Instant Paginated) ─────────────
+  app.get("/api/email-history", (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    const page = parseInt(req.query.page) || 1;
+    const limit = parseInt(req.query.limit) || 50;
+    const search = (req.query.search || "").trim().toLowerCase();
+    const skip = (page - 1) * limit;
+
+    const all = sentLogCache.getAllRecords();
+
+    const jobMap = new Map();
+    JOBS.forEach(j => {
+      if (j.email) jobMap.set(j.email.toLowerCase().trim(), j);
+    });
+
+    const parsed = all.map(r => {
+      const job = jobMap.get(r.email.toLowerCase());
+      return {
+        email: r.email,
+        date: r.date,
+        hour: r.hour,
+        company: job?.company || (r.email.split("@")[1] ? r.email.split("@")[1].split(".")[0].toUpperCase() : "—"),
+        role: job?.role || "—",
+        opened: job?.opened || false,
+        resumeClicked: job?.resumeClicked || false,
+        status: job?.status || "sent"
+      };
+    }).reverse();
+
+    const filtered = search
+      ? parsed.filter(r => r.email.toLowerCase().includes(search) || r.date.includes(search) || (r.company && r.company.toLowerCase().includes(search)))
+      : parsed;
+
+    const total = filtered.length;
+    const page_data = filtered.slice(skip, skip + limit);
+
+    res.json({ ok: true, total, page, limit, data: page_data });
   });
 
   // ─── 7. AUTOPILOT SUITE ENDPOINTS ─────────────────────────────
@@ -5204,38 +6192,72 @@ async function checkAndSyncInbox(options = {}) {
       const personalBlocked = report.rejected.filter(r => r.status === "BLOCKED_PERSONAL_DOMAIN");
       const invalid = report.rejected.filter(r => r.status === "INVALID_SYNTAX");
 
-      // Save ready emails as a new batch file
+      // ZERO-DUPLICATE PROTECTION SHIELD: Deduplicate against historical sent_log and jobs (unless bypassLock)
+      let finalReady = ready;
+      let duplicatesShieldBlocked = [];
+      if (CONFIG.strictZeroDuplicates !== false && !bypassLock) {
+        const filterRes = filterOutDuplicates(ready);
+        finalReady = filterRes.eligible;
+        duplicatesShieldBlocked = filterRes.duplicates;
+      }
+
+      // Save ready emails as a new batch file and append to active role queue
       let savedFile = null;
-      if (ready.length > 0) {
+      if (finalReady.length > 0) {
         const nums = fs.readdirSync(EMAILS_DIR)
           .filter(f => f.match(/^campaign_paste\d*\.txt$/))
           .map(f => parseInt((f.match(/\d+/) || [0])[0]));
         const nextNum = nums.length > 0 ? Math.max(...nums) + 1 : 1;
         savedFile = `campaign_paste${nextNum}.txt`;
-        const content = ready.map(r => r.company !== "Your Company" ? `${r.email}, ${r.company}` : r.email).join("\n");
+        const content = finalReady.map(r => r.company !== "Your Company" ? `${r.email}, ${r.company}` : r.email).join("\n");
         fs.writeFileSync(path.join(EMAILS_DIR, savedFile), content);
-        const lockNote = bypassLock ? " [Bypass 6-Month Lock]" : " [Send Mail & Lock Active]";
-        addLog(`📋  Quick Campaign${lockNote}: ${ready.length} emails saved to ${savedFile} (${cooldownBlocked.length} in cooldown, ${personalBlocked.length} personal blocked, ${invalid.length} invalid)`, "success");
 
-        // Reload queue
-        allEmails = loadAllEmailFiles();
+        // Also merge newly pasted leads into active role queue file so Autopilot/Role Hub sees them
+        try {
+          const activeSec = roleSections ? roleSections.getActiveSection() : null;
+          if (activeSec && activeSec.emailFile) {
+            const roleQueuePath = path.join(EMAILS_DIR, activeSec.emailFile);
+            const existingRaw = fs.existsSync(roleQueuePath) ? fs.readFileSync(roleQueuePath, "utf8") : "";
+            const existingLower = existingRaw.toLowerCase();
+            const newLines = finalReady
+              .filter(r => !existingLower.includes(r.email.toLowerCase()))
+              .map(r => r.company !== "Your Company" ? `${r.email}, ${r.company}` : r.email);
+            if (newLines.length > 0) {
+              const sep = existingRaw && !existingRaw.endsWith("\n") ? "\n" : "";
+              fs.writeFileSync(roleQueuePath, existingRaw + sep + newLines.join("\n") + "\n", "utf8");
+            }
+          }
+        } catch (_) {}
+
+        const lockNote = bypassLock ? " [Bypass 6-Month Lock]" : " [Send Mail & Lock Active]";
+        const dupeNote = duplicatesShieldBlocked.length > 0 ? `, ${duplicatesShieldBlocked.length} duplicate(s) blocked` : "";
+        addLog(`📋  Quick Campaign${lockNote}: ${finalReady.length} emails saved to ${savedFile} (${cooldownBlocked.length} in cooldown, ${personalBlocked.length} personal blocked, ${invalid.length} invalid${dupeNote})`, "success");
+
+        CONFIG.resendSentEmails = bypassLock;
+        state.overrideQueueFile = savedFile;
+        resetProgressIndex();
+
+        // Reload queue strictly from this pasted campaign batch
+        allEmails = loadAllEmailFiles(savedFile);
         state.total = allEmails.length;
         state.remainingEmails = Math.max(0, state.total - state.sent);
 
         // Auto-start campaign if requested
         if (autoStart && !state.running && allEmails.length > 0) {
           state.paused = false;
-          sendEmails().catch(err => addLog(`Send error: ${err.message}`, "error"));
-          addLog(`🚀  Quick Campaign auto-started! ${allEmails.length} emails in queue`, "success");
+          sendEmails(savedFile).catch(err => addLog(`Send error: ${err.message}`, "error"));
+          addLog(`🚀  Quick Campaign auto-started! ${allEmails.length} emails in queue (${savedFile})`, "success");
         }
+      } else if (duplicatesShieldBlocked.length > 0) {
+        addLog(`🛡️ [ZeroDuplicateShield] Quick Campaign blocked: All ${duplicatesShieldBlocked.length} pasted leads were already contacted previously!`, "warn");
       }
 
       logActivity({
         eventType: "QUICK_CAMPAIGN_PASTE",
         entity: "Campaign",
-        status: ready.length > 0 ? "SUCCESS" : "WARN",
-        message: `Quick paste (${mode}): ${ready.length} ready, ${cooldownBlocked.length} in cooldown, ${personalBlocked.length} personal blocked, ${invalid.length} invalid`,
-        metadata: { mode, ready: ready.length, cooldown: cooldownBlocked.length, personalBlocked: personalBlocked.length, invalid: invalid.length, suppressed: suppressed.length, file: savedFile }
+        status: finalReady.length > 0 ? "SUCCESS" : "WARN",
+        message: `Quick paste (${mode}): ${finalReady.length} ready, ${duplicatesShieldBlocked.length} duplicates blocked, ${cooldownBlocked.length} in cooldown, ${personalBlocked.length} personal blocked, ${invalid.length} invalid`,
+        metadata: { mode, ready: finalReady.length, duplicatesBlocked: duplicatesShieldBlocked.length, cooldown: cooldownBlocked.length, personalBlocked: personalBlocked.length, invalid: invalid.length, suppressed: suppressed.length, file: savedFile }
       });
 
       res.json({
@@ -5243,17 +6265,21 @@ async function checkAndSyncInbox(options = {}) {
         savedFile,
         mode,
         bypassLock,
-        autoStarted: autoStart && ready.length > 0,
+        duplicatesBlocked: duplicatesShieldBlocked.length,
+        duplicateDetails: duplicatesShieldBlocked.slice(0, 30),
+        autoStarted: autoStart && finalReady.length > 0,
         summary: {
           total: report.uniqueCount,
-          ready: ready.length,
+          ready: finalReady.length,
+          duplicatesBlocked: duplicatesShieldBlocked.length,
           cooldownBlocked: cooldownBlocked.length,
           personalBlocked: personalBlocked.length,
           suppressed: suppressed.length,
           invalid: invalid.length,
           rawReport: report.summary,
         },
-        ready: ready.slice(0, 50),
+        ready: finalReady.slice(0, 50),
+        duplicatesShieldBlocked: duplicatesShieldBlocked.slice(0, 50),
         cooldownBlocked: cooldownBlocked.slice(0, 50),
         personalBlocked: personalBlocked.slice(0, 50),
         suppressed: suppressed.slice(0, 20),
@@ -5535,6 +6561,8 @@ async function checkAndSyncInbox(options = {}) {
       retryCount: state.retried,
       workerCount: 1,
       uptime: Math.floor(process.uptime()),
+      shieldActive: true,
+      totalProtected: getDuplicateShieldStats().totalProtectedRecipients,
     });
   });
 
@@ -5645,26 +6673,76 @@ async function checkAndSyncInbox(options = {}) {
 
   app.post("/api/emails/compose", async (req, res) => {
     try {
-      const { to, cc, subject, body, action } = req.body;
+      const { to, cc, subject, body, action, company, role, resumeTrack, resumeFile } = req.body;
       if (!to) return res.status(400).json({ error: "Recipient email is required" });
+
+      const inferredDomainComp = (to.includes("@") ? to.split("@")[1].split(".")[0].replace(/[-_]+/g, " ").trim() : "");
+      const safeDomainComp = (inferredDomainComp && !/^(gmail|yahoo|outlook|hotmail|proton)$/i.test(inferredDomainComp))
+        ? inferredDomainComp.replace(/\b\w/g, c => c.toUpperCase())
+        : "your team";
+      const resolvedCompany = (company && company !== "Direct") ? company : safeDomainComp;
+      const profile = getCandidateProfile();
+      const candName = (!profile.name || profile.name.startsWith("Test")) ? "Milin Chaware" : profile.name;
+      const expStr = `${profile.years_experience || 4}+ years`;
+      const skillsStr = [...(profile.core_skills || ["Python", "Django", "FastAPI", "PostgreSQL", "Redis"])].slice(0, 6).join(", ");
+      const roleStr = role || profile.title || "Senior Python Backend Developer";
+
+      const hydrateVars = (str) => String(str || "")
+        .replace(/\\n/g, "\n")
+        .replace(/\{\{recruiter_name\}\}/gi, "Hiring Team")
+        .replace(/\{\{company\}\}|\{company\}/gi, resolvedCompany)
+        .replace(/\{\{job_title\}\}/gi, roleStr)
+        .replace(/\{\{candidate_name\}\}/gi, candName)
+        .replace(/\{\{experience\}\}/gi, expStr)
+        .replace(/\{\{skills\}\}/gi, skillsStr);
+
+      const finalSubject = hydrateVars(subject || `Application for ${roleStr} — ${candName}`);
+      const plainText = hydrateVars(body || "Hello");
+      const hasHtmlTags = /<(p|div|br|ul|ol|li|h[1-6])\b/i.test(plainText);
+      const htmlBody = hasHtmlTags
+        ? plainText
+        : `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14.5px;line-height:1.65;color:#1e293b;max-width:640px;">${plainText
+            .split(/\n{2,}/)
+            .map(p => `<p style="margin:0 0 12px 0;">${p.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>")}</p>`)
+            .join("")}</div>`;
+
+      const trackMap = {
+        backend: "Milin_Chaware_Resume.pdf",
+        fullstack: "Milin_Chaware_FullStack_Resume.pdf",
+        ai: "Milin_Chaware_AI_Resume.pdf",
+        data: "Milin_Chaware_Data_Resume.pdf"
+      };
+      const chosenResume = resumeFile || trackMap[resumeTrack] || null;
+      const attachments = getMailAttachment(chosenResume);
+
       if (action === "send") {
         if (!CONFIG.accounts || !CONFIG.accounts.length) {
           return res.status(500).json({ error: "No SMTP accounts configured" });
         }
+        if (CONFIG.strictZeroDuplicates !== false && isDuplicateEmail(to)) {
+          const details = getDuplicateDetails(to);
+          const detailMsg = details ? `Already contacted on ${details.date} (${details.company || "Direct"})` : "Already contacted";
+          return res.status(409).json({
+            ok: false,
+            error: `Zero-Duplicate Shield: ${to} has already been contacted (${detailMsg}). Double mailing is blocked.`,
+            duplicateBlocked: true
+          });
+        }
         const transporter = createTransporter(CONFIG.accounts[0]);
         await transporter.sendMail({
-          from: `"${CONFIG.accounts[0].gmailAddress}" <${CONFIG.accounts[0].gmailAddress}>`,
+          from: `"${candName}" <${CONFIG.accounts[0].gmailAddress}>`,
           to,
           cc: cc || undefined,
-          subject: subject || "Job Inquiry",
-          html: body || "<p>Hello</p>",
-          attachments: (CONFIG.attachmentEnabled && fs.existsSync(CONFIG.attachmentPath)) ? [{ path: CONFIG.attachmentPath }] : []
+          subject: finalSubject,
+          text: plainText,
+          html: htmlBody,
+          attachments: attachments || []
         });
-        recordSentEmail(to);
-        addLog(`✉️ Outreach email sent to ${to}`, "success");
+        markSent(to, resolvedCompany);
+        addLog(`✉️ Outreach email sent to ${to} (${resolvedCompany})`, "success");
         res.json({ ok: true, sent: true });
       } else {
-        allEmails.unshift({ email: to, company: req.body.company || "Target Company", sourceFile: "composer" });
+        allEmails.unshift({ email: to, company: resolvedCompany, sourceFile: "composer" });
         state.total = allEmails.length;
         addLog(`✉️ Outreach email queued for ${to}`, "info");
         res.json({ ok: true, queued: true });
@@ -5756,6 +6834,326 @@ async function checkAndSyncInbox(options = {}) {
     });
     res.json({ ok: true, message: "Emergency stop active. Outbound stream held safely.", state });
   });
+
+  // ══════════════════════════════════════════════════════════════════
+  // ─── RESUMEAUTO V10.0 APEX API ENDPOINTS ─────────────────────────
+  // ══════════════════════════════════════════════════════════════════
+
+  // 1. Overall APEX Platform Status
+  app.get("/api/v10/summary", (req, res) => {
+    try {
+      const activeAcct = CONFIG.accounts[state.accountIndex]?.gmailAddress || CONFIG.accounts[0]?.gmailAddress || "";
+      const warmup = getWarmupStatus(activeAcct);
+      const bounces = getBounceStats();
+      const campaigns = getCampaignStats();
+      const funnel = getFunnelStats();
+      const optimal = getOptimalSendTime();
+      res.json({
+        ok: true,
+        version: "10.0.0 APEX",
+        activeAccount: activeAcct,
+        wsClients: wsManager.getConnectedClients(),
+        warmup,
+        bounces,
+        campaigns,
+        funnel,
+        sendOptimization: { optimalHour: optimal.hour, day: optimal.day, confidence: optimal.confidence },
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 2. Spintax Preview & Variation Counter
+  app.post("/api/v10/spintax/preview", (req, res) => {
+    try {
+      const { text } = req.body || {};
+      if (!text) return res.status(400).json({ ok: false, error: "Text is required" });
+      const variations = countVariations(text);
+      const samples = [];
+      for (let i = 0; i < Math.min(5, variations || 1); i++) {
+        samples.push(processSpintax(text));
+      }
+      res.json({ ok: true, totalVariations: variations, samples });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 3. Pre-flight Spam Scorer API
+  app.post("/api/v10/spam-score", (req, res) => {
+    try {
+      const { subject, html, plainText, fromName, fromEmail } = req.body || {};
+      const result = scoreEmail({ subject, html, plainText, fromName, fromEmail });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 4. Warm-Up Status API
+  app.get("/api/v10/warmup/status", (req, res) => {
+    try {
+      const email = req.query.email || CONFIG.accounts[0]?.gmailAddress || "";
+      const status = getWarmupStatus(email);
+      res.json({ ok: true, email, ...status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 5. Bounces Directory API
+  app.get("/api/v10/bounces", (req, res) => {
+    try {
+      const stats = getBounceStats();
+      const allBounces = loadBounces();
+      res.json({ ok: true, stats, bounces: allBounces });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 6. Send-Time Heatmap API
+  app.get("/api/v10/optimizer/heatmap", (req, res) => {
+    try {
+      const heatmap = getHeatmapData();
+      const optimal = getOptimalSendTime();
+      res.json({ ok: true, optimal, ...heatmap });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 7. Multi-Campaign Queue API (GET, POST, DELETE)
+  app.get("/api/v10/campaigns", (req, res) => {
+    try {
+      const stats = getCampaignStats();
+      res.json({ ok: true, ...stats });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/v10/campaigns", (req, res) => {
+    try {
+      const { name, emailFile, template, scheduledTime, priority } = req.body || {};
+      const camp = addCampaign({ name, emailFile, template, scheduledTime, priority });
+      res.json({ ok: true, campaign: camp });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete("/api/v10/campaigns/:id", (req, res) => {
+    try {
+      const removed = removeCampaign(req.params.id);
+      res.json({ ok: removed });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 8. Funnel Analytics API
+  app.get("/api/v10/funnel", (req, res) => {
+    try {
+      const stats = getFunnelStats();
+      res.json({ ok: true, ...stats });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 9. Report Exports & Digest API
+  app.get("/api/v10/reports/digest", (req, res) => {
+    try {
+      const digest = generateDailyDigest();
+      res.json({ ok: true, digest });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get("/api/v10/reports/export-csv", (req, res) => {
+    try {
+      const reportsDir = path.resolve("./reports");
+      if (!fs.existsSync(reportsDir)) fs.mkdirSync(reportsDir, { recursive: true });
+      const outPath = path.join(reportsDir, `sent_log_${Date.now()}.csv`);
+      const csvPath = exportSentLogCSV(SENT_LOG, outPath);
+      res.download(csvPath, "sent_log_export.csv");
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════
+  // ─── 4 ROLE SECTIONS API (Data Analyst, Python, Full Stack, AI) ───
+  // ══════════════════════════════════════════════════════════════════
+  app.get("/api/sections", (req, res) => {
+    try {
+      const data = getAllSectionsWithStats();
+      const accounts = (CONFIG.accounts || []).map(a => a.gmailAddress);
+      res.json({ ok: true, ...data, accounts });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/sections/active", (req, res) => {
+    try {
+      const { sectionId } = req.body || {};
+      if (!sectionId) return res.status(400).json({ ok: false, error: "sectionId is required" });
+      const sec = setActiveSection(sectionId);
+
+      // Sync in-memory TEMPLATE with the newly activated section
+      if (sec.subject) TEMPLATE.subject = sec.subject;
+      if (sec.plainText) TEMPLATE.plainText = sec.plainText;
+      if (sec.html) TEMPLATE.html = sec.html;
+      fs.writeFileSync(TEMPLATE_FILE, JSON.stringify(TEMPLATE, null, 2));
+
+      // Sync active attachment config & state
+      CONFIG.attachment = path.resolve(sec.resumeFile);
+      state.activeSectionId = sec.id;
+      state.activeSectionName = sec.name;
+      state.overrideQueueFile = null;
+      resetProgressIndex();
+
+      allEmails = loadAllEmailFiles();
+      state.total = allEmails.length;
+      state.remainingEmails = Math.max(0, state.total - state.sent);
+
+      addLog(`🎯  Switched Active Track → ${sec.icon} ${sec.name} (${allEmails.length} Leads in Queue, ${sec.resumeFile})`, "success");
+      try {
+        broadcastLog({ time: new Date().toLocaleTimeString(), msg: `Switched track to ${sec.name}`, type: "success" });
+        broadcastState(state);
+      } catch (_) {}
+
+      res.json({ ok: true, activeSection: sec, template: TEMPLATE, leadCount: allEmails.length });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/sections/launch", async (req, res) => {
+    try {
+      const { sectionId, bypassLock } = req.body || {};
+      if (sectionId) {
+        setActiveSection(sectionId);
+      }
+      const sec = getActiveSection();
+      if (sec.subject) TEMPLATE.subject = sec.subject;
+      if (sec.plainText) TEMPLATE.plainText = sec.plainText;
+      if (sec.html) TEMPLATE.html = sec.html;
+      fs.writeFileSync(TEMPLATE_FILE, JSON.stringify(TEMPLATE, null, 2));
+      CONFIG.attachment = path.resolve(sec.resumeFile);
+      if (bypassLock !== undefined) {
+        CONFIG.resendSentEmails = Boolean(bypassLock);
+        saveSettings(CONFIG);
+      }
+      state.activeSectionId = sec.id;
+      state.activeSectionName = sec.name;
+      state.overrideQueueFile = null;
+      resetProgressIndex();
+
+      state.paused = false;
+      allEmails = loadAllEmailFiles();
+      state.total = allEmails.length;
+      state.remainingEmails = Math.max(0, state.total - state.sent);
+
+      addLog(`🚀  Launched Outreach Campaign for Track: ${sec.icon} ${sec.name} (${allEmails.length} Leads Queue)`, "success");
+      if (!state.running && allEmails.length > 0) {
+        sendEmails().catch(err => addLog(`Send error: ${err.message}`, "error"));
+      }
+      res.json({ ok: true, section: sec, total: allEmails.length, running: true, paused: false });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get("/api/sections/:id/leads", (req, res) => {
+    try {
+      const content = getSectionLeads(req.params.id);
+      const { sections } = loadRoleSections();
+      const sec = sections[req.params.id];
+      const count = countLeadsInFile(sec ? sec.emailFile : null);
+      res.json({ ok: true, sectionId: req.params.id, leadsText: content, count });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/sections/:id/leads", (req, res) => {
+    try {
+      const { leadsText } = req.body || {};
+      const count = saveSectionLeads(req.params.id, leadsText || "");
+      state.overrideQueueFile = null;
+      resetProgressIndex();
+      allEmails = loadAllEmailFiles();
+      state.total = allEmails.length;
+      state.remainingEmails = Math.max(0, state.total - state.sent);
+      addLog(`📁  Updated leads queue for section "${req.params.id}" (${count} leads total)`, "success");
+      res.json({ ok: true, leadCount: count, total: allEmails.length });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/sections/:id", (req, res) => {
+    try {
+      const updated = updateSection(req.params.id, req.body || {});
+      const active = getActiveSection();
+      if (active && active.id === req.params.id) {
+        if (updated.subject) TEMPLATE.subject = updated.subject;
+        if (updated.plainText) TEMPLATE.plainText = updated.plainText;
+        if (updated.html) TEMPLATE.html = updated.html;
+        fs.writeFileSync(TEMPLATE_FILE, JSON.stringify(TEMPLATE, null, 2));
+      }
+      res.json({ ok: true, section: updated });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post("/api/sections/send-test", async (req, res) => {
+    try {
+      const { sectionId, toEmail, testCompany } = req.body || {};
+      const { sections } = loadRoleSections();
+      const sec = sections[sectionId] || getActiveSection();
+      const targetEmail = toEmail || CONFIG.accounts[0]?.gmailAddress;
+      if (!targetEmail) return res.status(400).json({ ok: false, error: "No destination email provided" });
+
+      const comp = testCompany || "Innovative Tech Corp";
+      const subject = (sec.subject || TEMPLATE.subject).replace(/\{company\}/gi, comp);
+      const plain = formatCompanyPlaceholders(sec.plainText || TEMPLATE.plainText, comp);
+      const html = formatCompanyPlaceholders(sec.html || TEMPLATE.html, comp);
+
+      const transporter = nodemailer.createTransport({
+        service: "gmail",
+        auth: {
+          user: CONFIG.accounts[0]?.gmailAddress,
+          pass: CONFIG.accounts[0]?.appPassword
+        }
+      });
+
+      const attachments = getMailAttachment(sec.resumeFile);
+      const fromName = sec.senderName || `Milin Chaware | ${sec.name}`;
+      const fromEmail = sec.senderEmail || CONFIG.accounts[0]?.gmailAddress;
+
+      const mailOpts = {
+        from: `"${fromName}" <${fromEmail}>`,
+        to: targetEmail,
+        subject: `[${sec.shortTitle} Preview] ${subject}`,
+        text: plain,
+        html,
+        attachments: attachments || []
+      };
+
+      await transporter.sendMail(mailOpts);
+      addLog(`🧪  Test email for ${sec.icon} ${sec.name} sent to ${targetEmail}`, "success");
+      res.json({ ok: true, message: `Test email for ${sec.name} sent to ${targetEmail}` });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
   if (CONFIG.autoImapPoll) {
     setTimeout(() => { checkAndSyncInbox({ days: 3 }).catch(() => {}); }, 15000);
     setInterval(async () => {
@@ -5764,6 +7162,133 @@ async function checkAndSyncInbox(options = {}) {
       } catch(e) {}
     }, 15 * 60 * 1000);
   }
+
+  // ─── FEATURE FLAGS & 11-STAGE CRM CONTRACTS ───────────────────
+  app.get("/api/feature-flags", (req, res) => {
+    res.json({ ok: true, flags: loadFeatureFlags() });
+  });
+
+  app.post("/api/feature-flags", (req, res) => {
+    const updated = saveFeatureFlags(req.body || {});
+    addLog(`🎛️  Feature flags updated`, "info");
+    res.json({ ok: true, flags: updated });
+  });
+
+  app.get("/api/crm/stages", (req, res) => {
+    res.json({ ok: true, crmStages: CRM_PIPELINE_STAGES, allStatuses: APPLICATION_STATUSES });
+  });
+
+  // ─── AI INTELLIGENCE ENGINE PROXY & SERVICE SUPERVISOR ─────────
+  const AI_SERVICE_PORT = parseInt(process.env.AI_SERVICE_PORT || "8001", 10);
+  const AI_SERVICE_URL = `http://127.0.0.1:${AI_SERVICE_PORT}`;
+  let _aiProc = null;
+  let _aiBootPromise = null;
+
+  function ensureAiServiceRunning() {
+    if (_aiBootPromise) return _aiBootPromise;
+    _aiBootPromise = (async () => {
+      try {
+        const probe = await fetch(`${AI_SERVICE_URL}/health`, { signal: AbortSignal.timeout(1200) });
+        if (probe.ok) return true;
+      } catch (_) {}
+
+      const venvPy = path.join(__dirname, "ai_service", ".venv", process.platform === "win32" ? "Scripts" : "bin", process.platform === "win32" ? "python.exe" : "python");
+      if (!fs.existsSync(venvPy)) {
+        _aiBootPromise = null;
+        return false;
+      }
+
+      if (!_aiProc) {
+        const { spawn } = require("child_process");
+        _aiProc = spawn(venvPy, ["-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", String(AI_SERVICE_PORT)], {
+          cwd: path.join(__dirname, "ai_service"),
+          stdio: "ignore",
+          windowsHide: true,
+          env: { ...process.env }
+        });
+        _aiProc.on("exit", () => { _aiProc = null; _aiBootPromise = null; });
+        const cleanupAi = () => { try { if (_aiProc) _aiProc.kill(); } catch (_) {} };
+        process.once("exit", cleanupAi);
+        process.once("SIGINT", cleanupAi);
+        process.once("SIGTERM", cleanupAi);
+      }
+
+      for (let i = 0; i < 40; i++) {
+        await sleep(350);
+        try {
+          const check = await fetch(`${AI_SERVICE_URL}/health`, { signal: AbortSignal.timeout(800) });
+          if (check.ok) return true;
+        } catch (_) {}
+      }
+      _aiBootPromise = null;
+      return false;
+    })();
+    return _aiBootPromise;
+  }
+
+  if (process.env.NODE_ENV !== "test") {
+    setTimeout(() => { ensureAiServiceRunning().catch(() => {}); }, 800);
+  }
+
+  app.use("/api/ai-engine", async (req, res) => {
+    try {
+      const ready = await ensureAiServiceRunning();
+      if (!ready) {
+        return res.status(503).json({
+          ok: false,
+          error: "Python AI Intelligence Service is starting or unavailable on port " + AI_SERVICE_PORT
+        });
+      }
+      const targetPath = req.url === "/" ? "/health" : req.url;
+      const targetUrl = `${AI_SERVICE_URL}${targetPath}`;
+      const ct = String(req.headers["content-type"] || "");
+      const doForward = async () => {
+        const fetchOpts = { method: req.method, headers: {} };
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          if (ct.includes("multipart/form-data")) {
+            const { Readable } = require("stream");
+            fetchOpts.headers["content-type"] = ct;
+            if (req.headers["content-length"]) fetchOpts.headers["content-length"] = req.headers["content-length"];
+            fetchOpts.body = Readable.toWeb(req);
+            fetchOpts.duplex = "half";
+          } else {
+            fetchOpts.headers["content-type"] = "application/json";
+            fetchOpts.body = JSON.stringify(req.body || {});
+          }
+        }
+        return await fetch(targetUrl, fetchOpts);
+      };
+
+      let upstream;
+      try {
+        upstream = await doForward();
+      } catch (connErr) {
+        // Self-heal: if Python AI process stopped/restarted, re-spawn and retry JSON/GET once
+        _aiBootPromise = null;
+        _aiProc = null;
+        const reReady = await ensureAiServiceRunning();
+        if (!reReady || ct.includes("multipart/form-data")) throw connErr;
+        upstream = await doForward();
+      }
+      const respCt = String(upstream.headers.get("content-type") || "");
+      const disp = upstream.headers.get("content-disposition");
+      if (disp || respCt.includes("wordprocessingml") || respCt.includes("octet-stream")) {
+        const binBuf = Buffer.from(await upstream.arrayBuffer());
+        if (respCt) res.setHeader("Content-Type", respCt);
+        if (disp) res.setHeader("Content-Disposition", disp);
+        return res.status(upstream.status).send(binBuf);
+      }
+      const rawText = await upstream.text();
+      res.status(upstream.status);
+      try {
+        return res.json(JSON.parse(rawText));
+      } catch (_) {
+        return res.send(rawText);
+      }
+    } catch (err) {
+      return res.status(502).json({ ok: false, error: `AI Service proxy error: ${err.message}` });
+    }
+  });
 
   if (CONFIG.autoDripFollowup !== false) {
     startDripSupervisor();
@@ -5774,7 +7299,8 @@ async function checkAndSyncInbox(options = {}) {
     startAutopilotSupervisor();
   }
 
-  app.listen(CONFIG.dashboardPort, () => {
+  const server = app.listen(CONFIG.dashboardPort, () => {
+    initWebSocket(server);
     addLog(`🌐  Dashboard → http://localhost:${CONFIG.dashboardPort}`, "info");
     if (state.autopilot) {
       addLog(`🤖  Autopilot Engine: ACTIVATED — in-flight shield & scheduler online`, "success");
@@ -5888,7 +7414,7 @@ body::before{
   inset:-10%;
   width:120%;
   height:120%;
-  z-index:0;
+  z-index:-1;
   pointer-events:none;
   background:
     radial-gradient(circle 540px at 15% 20%, rgba(34,211,238,0.08) 0%, transparent 70%),
@@ -5908,7 +7434,7 @@ body::after{
   content:'';
   position:fixed;
   inset:0;
-  z-index:0;
+  z-index:-1;
   pointer-events:none;
   background-image:
     linear-gradient(rgba(99,102,241,0.035) 1px, transparent 1px),
@@ -5922,7 +7448,7 @@ body::after{
 .bg-particles{
   position:fixed;
   inset:0;
-  z-index:0;
+  z-index:-1;
   pointer-events:none;
   overflow:hidden;
 }
@@ -7117,6 +8643,7 @@ html, body {
         <button class="btn btn-ghost cmd-palette-btn" onclick="toggleCmdPalette()" title="Command Palette (Ctrl+K)" style="padding:6px 10px"><span class="kbd">&#x2318;K</span></button>
       </div>
       <div class="header-status-bar">
+        <div class="status-pill" id="shield-status-pill" title="Zero-Duplicate Shield — Double Mails Permanently Blocked" style="display:flex;align-items:center;gap:6px;background:rgba(52,211,153,0.12);border:1px solid rgba(52,211,153,0.35)"><span style="color:var(--green);font-weight:800">🛡️ ZERO-DUPE</span><span style="color:var(--text-dim)">|</span><span id="shield-count-text" style="font-weight:800;color:var(--green)">PROTECTED</span></div>
         <div class="status-pill" title="Worker Telemetry & Queue Engine" style="display:flex;align-items:center;gap:6px"><span id="worker-status-text" style="color:var(--green);font-weight:700">● READY</span><span style="color:var(--text-dim)">|</span><span style="font-size:10px;color:var(--text-dim)">Queue:</span><span id="worker-queue-text" style="font-weight:800;color:var(--accent)">0</span></div>
         <div class="status-pill"><div class="dot stopped" id="dot"></div><span id="stxt">Ready</span></div>
         <button class="btn btn-r" id="btn-emergency-stop" onclick="triggerEmergencyStop()" title="Emergency Stop All Automation (Hold Queues)" style="padding:6px 12px;font-size:11px;font-weight:800;letter-spacing:0.5px">🛑 STOP ALL</button>
@@ -7133,6 +8660,8 @@ html, body {
     <button class="tab-btn" onclick="switchTab('template',this)" id="tab-template">&#x1F4DD; Template</button>
     <button class="tab-btn" onclick="switchTab('emails',this)" id="tab-emails">&#x1F48C; Emails</button>
     <button class="tab-btn" onclick="switchTab('analytics',this)" id="tab-analytics">&#x1F4CA; Analytics</button>
+    <button class="btn btn-ghost" onclick="toggleCommandPalette()" id="btn-cmd-palette" style="font-size:11px;padding:6px 12px;border:1px solid rgba(129,140,248,0.45);background:rgba(129,140,248,0.12);color:var(--accent);display:inline-flex;align-items:center;gap:6px;border-radius:10px;font-weight:700;cursor:pointer;margin-right:8px" title="Quick Action Spotlight (Ctrl+K)">⚡ ⌘K Quick Actions</button>
+    <button class="tab-btn" onclick="switchTab('mailstore',this)" id="tab-mailstore" style="border:1px solid rgba(34,211,238,0.4);background:rgba(34,211,238,0.08);color:var(--cyan)"><span class="icon">🔍</span> Mail Store &amp; Analysis</button>
     <button class="tab-btn" onclick="switchTab('jobs',this)" id="tab-jobs">&#x1F4CB; Jobs</button>
     <button class="tab-btn" onclick="switchTab('inbox',this)" id="tab-inbox">&#x1F4E5; Inbox <span id="tab-inbox-badge" style="display:none;background:var(--green);color:#000;border-radius:10px;font-size:9px;padding:1px 6px;margin-left:4px;font-weight:900"></span></button>
     <button class="tab-btn" onclick="switchTab('interviews',this)" id="tab-interviews">📅 Interviews</button>
@@ -7142,6 +8671,126 @@ html, body {
 
   <!-- ══════════ DASHBOARD TAB ══════════ -->
   <div id="panel-dashboard" class="tab-panel active">
+    <!-- ══════════ GENTLE MULTI-ROLE RECRUITER OUTREACH HUB (HOME) ══════════ -->
+    <div class="card card-3d" id="home-role-hub" style="margin-bottom:14px;background:linear-gradient(135deg,rgba(15,23,42,0.92) 0%,rgba(30,27,75,0.7) 100%);border:1px solid rgba(129,140,248,0.28);border-radius:18px;padding:20px;box-shadow:0 14px 40px rgba(0,0,0,0.45);position:relative;overflow:hidden;">
+      <!-- Subtle ambient glowing accent bar -->
+      <div id="home-role-glow-bar" style="position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,#38bdf8,#34d399,#818cf8,#c084fc);transition:all .3s ease"></div>
+
+      <!-- Hub Header -->
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px">
+        <div style="display:flex;align-items:center;gap:12px">
+          <div style="width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,rgba(99,102,241,0.25),rgba(168,85,247,0.25));border:1px solid rgba(168,85,247,0.4);display:flex;align-items:center;justify-content:center;font-size:22px" id="home-active-icon">
+            🎯
+          </div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span style="font-size:16px;font-weight:800;letter-spacing:0.3px;color:#f8fafc">Multi-Role Outreach Profile Hub</span>
+              <span class="badge" id="home-active-track-badge" style="font-size:11px;font-weight:800;padding:3px 10px;border-radius:12px;background:rgba(52,211,153,0.18);color:#86efac;border:1px solid rgba(52,211,153,0.3)">
+                ● Active: Python Developer
+              </span>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-dim);margin-top:2px">
+              Gentle 1-click role selection: Targeted resume, tailored pitch, dedicated recipient queue &amp; sender email ID.
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn btn-sm" onclick="openLeadsDrawer()" style="font-size:11px;font-weight:600;padding:6px 12px;background:rgba(255,255,255,0.06);border:1px solid var(--border);color:var(--text)">
+            📂 View / Edit Leads Queue
+          </button>
+          <button class="btn btn-sm" onclick="sendSectionTestUI()" style="font-size:11px;font-weight:600;padding:6px 12px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.3);color:#38bdf8">
+            🧪 Send Test to Admin
+          </button>
+          <button class="btn btn-sm" onclick="togglePitchPreviewDrawer()" style="font-size:11px;font-weight:600;padding:6px 12px;background:rgba(255,255,255,0.06);border:1px solid var(--border);color:var(--text)">
+            👁️ Preview Pitch
+          </button>
+        </div>
+      </div>
+
+      <!-- 4 Role Profile Selector Cards -->
+      <div id="home-role-cards-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px">
+        <!-- Rendered dynamically by loadHomeRoleSections() -->
+      </div>
+
+      <!-- Active Profile Details & Sender Email Configuration Bay -->
+      <div id="home-active-bay" style="background:rgba(8,12,25,0.7);border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:14px 16px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px">
+        <div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">
+          <!-- Sender Email Setting -->
+          <div>
+            <div style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:0.6px;color:var(--text-dim);margin-bottom:4px">
+              ✉️ Sender Mail ID (From)
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <input type="text" id="home-sender-email-input" style="font-size:12px;font-family:var(--mono);padding:5px 10px;border-radius:8px;background:rgba(0,0,0,0.35);border:1px solid var(--border);color:#f8fafc;width:220px" placeholder="sender@gmail.com" />
+              <button class="btn btn-sm" onclick="saveSectionSenderUI()" style="font-size:11px;padding:5px 10px;background:rgba(99,102,241,0.2);border:1px solid var(--accent);color:#a5b4fc" title="Save sender email for this role">
+                💾 Save
+              </button>
+            </div>
+          </div>
+
+          <!-- Active Resume PDF -->
+          <div>
+            <div style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:0.6px;color:var(--text-dim);margin-bottom:4px">
+              📄 Attached Resume PDF
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span id="home-active-resume-name" style="font-size:12px;font-weight:600;color:#f8fafc;font-family:var(--mono)">Milin_Chaware_Resume.pdf</span>
+              <span class="badge" id="home-resume-status" style="font-size:10px;padding:2px 6px;border-radius:6px;background:rgba(52,211,153,0.15);color:#34d399">Verified</span>
+            </div>
+          </div>
+
+          <!-- Dedicated Recipient Queue -->
+          <div>
+            <div style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:0.6px;color:var(--text-dim);margin-bottom:4px">
+              🎯 Recipient Leads Queue
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span id="home-active-queue-name" style="font-size:12px;color:var(--text-secondary);font-family:var(--mono)">emails_python_developer.txt</span>
+              <span class="badge" id="home-leads-count-badge" style="font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px;background:rgba(99,102,241,0.2);color:#c7d2fe">920 Leads</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Launch Outreach Action -->
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn btn-g" id="btn-home-launch-role" onclick="launchActiveRoleOutreachUI()" style="font-size:13px;font-weight:800;padding:9px 20px;border-radius:10px;box-shadow:0 4px 18px rgba(52,211,153,0.3);letter-spacing:0.3px">
+            🚀 Send Outreach for This Role
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsible Quick Pitch Preview Drawer -->
+      <div id="home-pitch-preview-drawer" style="display:none;margin-top:12px;background:rgba(0,0,0,0.3);border:1px solid rgba(255,255,255,0.06);border-radius:10px;padding:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span style="font-size:11px;font-weight:700;color:var(--text-dim);text-transform:uppercase">Subject &amp; Body Preview</span>
+          <button class="btn btn-sm" onclick="togglePitchPreviewDrawer()" style="font-size:10px;padding:2px 6px">Close</button>
+        </div>
+        <div id="home-pitch-subject-preview" style="font-size:12px;font-weight:700;color:var(--text);margin-bottom:6px"></div>
+        <pre id="home-pitch-body-preview" style="font-size:11px;color:var(--text-secondary);white-space:pre-wrap;max-height:160px;overflow-y:auto;background:rgba(0,0,0,0.4);padding:8px;border-radius:6px;font-family:var(--sans)"></pre>
+      </div>
+
+      <!-- Quick Leads Editor Modal / Drawer -->
+      <div id="home-leads-editor-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.75);z-index:9999;align-items:center;justify-content:center;backdrop-filter:blur(6px)">
+        <div style="background:#0f172a;border:1px solid rgba(99,102,241,0.3);border-radius:16px;width:90%;max-width:680px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.8)">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+            <div>
+              <span style="font-size:15px;font-weight:800;color:#f8fafc" id="leads-modal-title">Edit Recipient Queue</span>
+              <div style="font-size:11px;color:var(--text-dim)">One email per line, or "email@company.com, Company Name, Recruiter Name"</div>
+            </div>
+            <button class="btn btn-sm" onclick="closeLeadsDrawer()" style="font-size:14px;padding:4px 10px">&times;</button>
+          </div>
+          <textarea id="leads-modal-textarea" style="width:100%;height:320px;background:#050914;border:1px solid var(--border);border-radius:10px;padding:12px;color:#f8fafc;font-family:var(--mono);font-size:12px;line-height:1.5;resize:vertical" placeholder="hr@targetcorp.com, TargetCorp, Sarah"></textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px">
+            <span style="font-size:11px;color:var(--text-dim)" id="leads-modal-count-status">0 leads detected</span>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-sm" onclick="closeLeadsDrawer()" style="font-size:12px;padding:7px 14px">Cancel</button>
+              <button class="btn btn-g" onclick="saveLeadsDrawer()" style="font-size:12px;font-weight:700;padding:7px 18px">💾 Save Leads to Queue</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
     <!-- ═══ v8.6: AUTOPILOT COMMAND CENTER ═══ -->
     <div class="card glass-command card-3d" id="autopilot-command-card" style="margin-bottom:14px;background:linear-gradient(135deg,rgba(99,102,241,0.08) 0%,rgba(168,85,247,0.05) 100%);border:1px solid rgba(139,92,246,0.3);position:relative;overflow:hidden">
       <div class="ap-header" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
@@ -7507,6 +9156,29 @@ html, body {
 
   <!-- ══════════ TEMPLATE TAB ══════════ -->
   <div id="panel-template" class="tab-panel">
+    <!-- 4 Multi-Track Role Sections Grid -->
+    <div class="card" style="background:linear-gradient(135deg,rgba(30,41,59,0.85) 0%,rgba(15,23,42,0.95) 100%);border:1px solid rgba(148,163,184,0.25);border-radius:12px;padding:16px 20px;margin-bottom:16px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span style="font-size:20px;">🎯</span>
+            <span style="font-size:15px;font-weight:800;color:var(--text);letter-spacing:0.3px;">Multi-Track Role Sections</span>
+            <span id="role-track-badge" style="font-size:10px;font-family:var(--mono);font-weight:800;padding:3px 10px;border-radius:12px;background:rgba(52,211,153,0.18);color:#86efac;border:1px solid rgba(52,211,153,0.3);">4 Active Roles</span>
+          </div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">
+            Select a role track below. Each section switches to its own dedicated email template, targeted resume attachment, and recipient queue.
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="btn btn-ghost" onclick="loadRoleSectionsUI()" style="padding:5px 12px;font-size:11px;" title="Reload sections from disk">🔄 Refresh Tracks</button>
+        </div>
+      </div>
+
+      <div id="role-sections-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;">
+        <!-- Populated dynamically via renderRoleSections() -->
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-title">&#x1F4DD; Email Template Manager</div>
       <div class="token-bar">
@@ -8536,6 +10208,359 @@ html, body {
     </div>
   </div>
 
+  <!-- ══════════ ULTRA MAIL STORE & SENT ANALYSIS TAB ══════════ -->
+  <div id="panel-mailstore" class="tab-panel">
+    <div style="max-width:1140px;margin:0 auto">
+
+      <!-- Hero Header -->
+      <div style="background:linear-gradient(135deg,rgba(34,211,238,0.12),rgba(129,140,248,0.09));border:1px solid rgba(34,211,238,0.28);border-radius:20px;padding:26px 30px;margin-bottom:20px;position:relative;overflow:hidden">
+        <div style="position:absolute;inset:0;background:radial-gradient(circle 380px at 85% 50%,rgba(129,140,248,0.14),transparent);pointer-events:none"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;margin-bottom:18px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <div style="width:54px;height:54px;border-radius:16px;background:linear-gradient(135deg,rgba(34,211,238,0.28),rgba(129,140,248,0.22));border:1px solid rgba(34,211,238,0.45);display:flex;align-items:center;justify-content:center;font-size:26px;box-shadow:0 0 24px rgba(34,211,238,0.25)">&#x1F50D;</div>
+            <div>
+              <div style="font-size:22px;font-weight:900;color:var(--text);letter-spacing:-0.3px">Ultra Mail Store &amp; Sent Intelligence</div>
+              <div style="font-size:12px;color:var(--text-dim);margin-top:2px">Deep deliverability audit across sent logs, application tracker &amp; colleague history with 0ms in-memory indexing &amp; AI Pitch Studio.</div>
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center">
+            <span style="font-size:11px;padding:6px 14px;border-radius:20px;background:rgba(52,211,153,0.14);border:1px solid rgba(52,211,153,0.35);color:var(--green);font-weight:800">&#x1F6E1;&#xFE0F; Zero-Duplicate Shield ACTIVE</span>
+            <button class="btn btn-ghost" onclick="loadMailStoreUI()" style="padding:6px 14px;font-size:12px">&#x1F504; Refresh</button>
+          </div>
+        </div>
+
+        <!-- Metric Ribbon -->
+        <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));gap:12px">
+          <div style="background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:12px 16px">
+            <div style="font-size:10px;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:4px">&#x1F4EC; Total Sent Emails</div>
+            <div style="font-size:24px;font-weight:900;color:var(--cyan);font-family:var(--mono)" id="ms-stat-sent">&#x2014;</div>
+          </div>
+          <div style="background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:12px 16px">
+            <div style="font-size:10px;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:4px">&#x1F465; Recruiter DB Leads</div>
+            <div style="font-size:24px;font-weight:900;color:var(--accent);font-family:var(--mono)" id="ms-stat-recruiters">&#x2014;</div>
+          </div>
+          <div style="background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:12px 16px">
+            <div style="font-size:10px;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:4px">&#x1F4CB; Active Queue (emails.txt)</div>
+            <div style="font-size:24px;font-weight:900;color:var(--yellow);font-family:var(--mono)" id="ms-stat-queue">&#x2014;</div>
+          </div>
+          <div style="background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.07);border-radius:14px;padding:12px 16px">
+            <div style="font-size:10px;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:4px">&#x26A1; Engine Latency</div>
+            <div style="font-size:18px;font-weight:800;color:var(--green);margin-top:4px">&#x26A1; &lt; 1ms In-Memory</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sub-Navigation Pills -->
+      <div style="display:flex;gap:8px;margin-bottom:18px;border-bottom:1px solid var(--border);padding-bottom:12px">
+        <button class="btn btn-b" id="ms-subtab-single" onclick="mailStoreSwitchSubTab('single')" style="font-size:12px;border-radius:10px">&#x1F50D; Single Email Deep Audit &amp; Add</button>
+        <button class="btn btn-ghost" id="ms-subtab-batch" onclick="mailStoreSwitchSubTab('batch')" style="font-size:12px;border-radius:10px">&#x26A1; Bulk Paste &amp; Batch Analyzer</button>
+        <button class="btn btn-ghost" id="ms-subtab-extractor" onclick="mailStoreSwitchSubTab('extractor')" style="font-size:12px;border-radius:10px">&#x26A1; Smart Lead Extractor &amp; Deduplicator</button>
+        <button class="btn btn-ghost" id="ms-subtab-history" onclick="mailStoreSwitchSubTab('history')" style="font-size:12px;border-radius:10px">&#x1F4DC; Full Sent History Archive</button>
+      </div>
+
+      <!-- ════════ VIEW 1: SINGLE EMAIL DEEP AUDIT & STORE ════════ -->
+      <div id="ms-view-single">
+        <!-- Search Box -->
+        <div class="card" style="margin-bottom:18px;padding:20px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <div style="font-size:13px;font-weight:700;color:var(--text)">&#x1F50E; Instant Live Email Deliverability &amp; History Lookup</div>
+            <div style="font-size:11px;color:var(--cyan);font-weight:600" id="ms-live-timing">⚡ 0ms Client Cache Active</div>
+          </div>
+          <div style="position:relative">
+            <input id="ms-single-input" class="form-input"
+              style="padding-left:44px;padding-right:120px;font-size:15px;height:50px;border-color:rgba(34,211,238,0.45);border-radius:12px;background:rgba(0,0,0,0.3)"
+              placeholder="Type any email address (e.g. spruha.bhagde@zensar.com or recruiter@google.com)..."
+              oninput="mailStoreDebounceSingle(this.value)"
+              onkeydown="if(event.key==='Enter')mailStoreSingleLookup(this.value)"
+            />
+            <div style="position:absolute;left:14px;top:50%;transform:translateY(-50%);font-size:18px;pointer-events:none">&#x1F4E7;</div>
+            <button class="btn btn-b" onclick="mailStoreSingleLookup(document.getElementById('ms-single-input').value)"
+              style="position:absolute;right:8px;top:7px;height:36px;border-radius:8px">&#x26A1; Audit Now</button>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:11px;color:var(--text-dim)">
+            <div>Checks sent_log.txt, jobs.json, recruiters.json, suppression lists, active queue &amp; domain colleagues.</div>
+            <div style="display:flex;gap:8px">
+              <span style="cursor:pointer;color:var(--cyan);text-decoration:underline" onclick="document.getElementById('ms-single-input').value='spruha.bhagde@zensar.com';mailStoreSingleLookup('spruha.bhagde@zensar.com')">Try Sent Email</span>
+              <span>&bull;</span>
+              <span style="cursor:pointer;color:var(--green);text-decoration:underline" onclick="document.getElementById('ms-single-input').value='fresh.recruiter@hypergrowth.ai';mailStoreSingleLookup('fresh.recruiter@hypergrowth.ai')">Try Fresh Email</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Verdict Banner -->
+        <div id="ms-single-verdict" style="display:none;margin-bottom:18px"></div>
+
+        <!-- Deep Details Grid -->
+        <div id="ms-single-details" style="display:none;margin-bottom:18px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(320px, 1fr));gap:14px">
+            <!-- Sent Records Card & Visual Timeline -->
+            <div class="card" style="padding:16px">
+              <div style="font-size:12px;font-weight:800;color:var(--accent);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between">
+                <span>&#x1F4C5; Sent History &amp; Timeline</span>
+                <span id="ms-single-sent-count" style="font-size:11px;color:var(--text-dim)"></span>
+              </div>
+              <div id="ms-single-sent-body" style="font-size:12px"></div>
+            </div>
+
+            <!-- Colleague & Domain Intelligence Card -->
+            <div class="card" style="padding:16px">
+              <div style="font-size:12px;font-weight:800;color:var(--yellow);text-transform:uppercase;letter-spacing:0.8px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between">
+                <span>&#x1F3E2; Company &amp; Colleague Touchpoints</span>
+                <span id="ms-single-colleague-count" style="font-size:11px;color:var(--text-dim)"></span>
+              </div>
+              <div id="ms-single-colleague-body" style="font-size:12px"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Store & AI Pitch Card -->
+        <div class="card" id="ms-single-store-card" style="display:none;padding:20px;border:1px solid rgba(99,102,241,0.28)">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:8px">
+            <div>
+              <div style="font-size:14px;font-weight:800;color:var(--text)">&#x1F4BE; Store in Mail Store &amp; Lead Directory</div>
+              <div style="font-size:11px;color:var(--text-dim)">Save recruiter lead details or add directly to campaign queue.</div>
+            </div>
+            <button class="btn btn-p" onclick="mailStoreOpenPitchStudioUI()" style="font-size:11px;padding:6px 12px">&#x2728; AI Cold Outreach Pitch Studio</button>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:12px;margin-bottom:12px">
+            <div>
+              <label class="form-label">Recruiter / Contact Name</label>
+              <input id="ms-store-name" class="form-input" placeholder="e.g. Sarah Jenkins" />
+            </div>
+            <div>
+              <label class="form-label">Company Name</label>
+              <input id="ms-store-company" class="form-input" placeholder="e.g. Acme Corp" />
+            </div>
+            <div>
+              <label class="form-label">Job Title / Role</label>
+              <input id="ms-store-role" class="form-input" value="Technical Recruiter" />
+            </div>
+          </div>
+          <div style="margin-bottom:14px">
+            <label class="form-label">Notes / Source</label>
+            <input id="ms-store-notes" class="form-input" placeholder="e.g. LinkedIn outreach lead, hiring for Python Senior Dev" />
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;border-top:1px solid var(--border);padding-top:14px">
+            <label style="display:flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;color:var(--text-dim)">
+              <input type="checkbox" id="ms-store-strict" checked style="accent-color:var(--cyan)" />
+              Strict Duplicate Shield (Block if already sent)
+            </label>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost" onclick="mailStoreSaveSingle('recruiters')">&#x1F4BE; Save to Recruiter DB</button>
+              <button class="btn btn-b" onclick="mailStoreSaveSingle('both')">&#x1F680; Save &amp; Add to Queue</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ════════ VIEW 2: BULK PASTE & BATCH ANALYZER ════════ -->
+      <div id="ms-view-batch" style="display:none">
+        <div class="card" style="padding:22px;margin-bottom:18px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+            <div>
+              <div style="font-size:14px;font-weight:800;color:var(--text)">&#x26A1; Multi-Email Batch Analyzer &amp; Auto-Clean</div>
+              <div style="font-size:11px;color:var(--text-dim);margin-top:2px">Paste raw email lists, CSV dumps, or drag-and-drop file. Extracts emails and runs parallel deliverability audits.</div>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost" onclick="mailStoreFillSampleBatch()" style="font-size:11px;padding:4px 10px">&#x1F4A1; Load Sample</button>
+              <button class="btn btn-ghost" onclick="document.getElementById('ms-batch-text').value=''" style="font-size:11px;padding:4px 10px">&#x1F9F9; Clear</button>
+            </div>
+          </div>
+
+          <!-- Drag and Drop Zone -->
+          <div id="ms-drop-zone"
+            style="border:2px dashed rgba(99,102,241,0.35);border-radius:12px;padding:16px;text-align:center;margin-bottom:12px;background:rgba(0,0,0,0.2);cursor:pointer;transition:all .2s"
+            ondragover="event.preventDefault();this.style.borderColor='var(--cyan)';this.style.background='rgba(34,211,238,0.08)'"
+            ondragleave="this.style.borderColor='rgba(99,102,241,0.35)';this.style.background='rgba(0,0,0,0.2)'"
+            ondrop="mailStoreHandleDrop(event)"
+            onclick="document.getElementById('ms-file-input').click()">
+            <input type="file" id="ms-file-input" style="display:none" accept=".csv,.txt" onchange="mailStoreHandleFileSelect(event)" />
+            <div style="font-size:24px;margin-bottom:4px">&#x1F4C2;</div>
+            <div style="font-size:12px;font-weight:700;color:var(--text)">Drop CSV or TXT lead file here, or click to browse</div>
+            <div style="font-size:11px;color:var(--text-dim);margin-top:2px">Automatically extracts and normalizes emails from spreadsheets &amp; documents</div>
+          </div>
+
+          <textarea id="ms-batch-text" class="form-textarea"
+            style="height:140px;font-family:var(--mono);font-size:12px;line-height:1.5;margin-bottom:12px"
+            placeholder="Paste emails here (one per line, comma separated, or raw text with emails)...&#10;Example:&#10;spruha.bhagde@zensar.com&#10;john.doe@google.com, Senior Recruiter&#10;talent@freshstartup2026.com&#10;alex@amazon.com"></textarea>
+          
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+            <div style="font-size:11px;color:var(--text-dim)">Automatically detects and extracts all valid email formats.</div>
+            <button class="btn btn-b" onclick="mailStoreRunBatchAudit()" style="padding:8px 20px;font-size:13px;font-weight:700">&#x26A1; Run Deep Batch Audit</button>
+          </div>
+        </div>
+
+        <!-- Batch Summary Banner -->
+        <div id="ms-batch-summary" style="display:none;margin-bottom:18px" class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+            <div style="display:flex;gap:8px;flex-wrap:wrap" id="ms-batch-chips"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-g" onclick="mailStoreSaveBatchFresh()" style="font-size:12px;font-weight:700">&#x2728; Store &amp; Queue FRESH Only (Zero Duplicate)</button>
+              <button class="btn btn-ghost" onclick="mailStoreCopyFresh()" style="font-size:12px">&#x1F4CB; Copy Fresh</button>
+              <button class="btn btn-ghost" onclick="mailStoreExportBatchCSV()" style="font-size:12px">&#x1F4E5; Export CSV</button>
+            </div>
+          </div>
+          <!-- Results Table -->
+          <div style="overflow-x:auto">
+            <table class="jobs-table" style="font-size:12px;margin:0">
+              <thead>
+                <tr>
+                  <th>Recipient Email</th>
+                  <th>Company / Domain</th>
+                  <th>Quality Score</th>
+                  <th>Audit Status</th>
+                  <th>Sent History Details</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ms-batch-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      
+      <!-- ════════ VIEW 4: SMART LEAD EXTRACTOR & DEDUPLICATOR ════════ -->
+      <div id="ms-view-extractor" style="display:none">
+        <div class="card" style="padding:22px;margin-bottom:18px">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+            <div>
+              <div style="font-size:16px;font-weight:900;color:var(--text);letter-spacing:0.2px">&#x26A1; High-Velocity Lead Extractor &amp; Live Deduplication Matrix</div>
+              <div style="font-size:12px;color:var(--text-dim);margin-top:3px">
+                Paste raw unstructured text (LinkedIn comments, recruiter threads, resumes, HTML, or CSV lists). The engine auto-parses candidate details, cross-checks against 1,600+ sent records, and isolates fresh corporate leads instantly.
+              </div>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost" style="font-size:11px" onclick="mailStoreLoadExtractorSample()">&#x1F4C4; Load Recruiter Sample</button>
+              <button class="btn btn-ghost" style="font-size:11px" onclick="document.getElementById('ms-extractor-input').value=''; mailStoreRunExtractor()">&#x1F9F9; Clear</button>
+            </div>
+          </div>
+
+          <textarea id="ms-extractor-input" rows="6" style="width:100%;font-family:var(--mono);font-size:12px;padding:14px;border-radius:12px;background:rgba(10,15,30,0.7);border:1px solid var(--border);color:var(--text);resize:vertical" placeholder="Paste unstructured recruiter text, email dumps, LinkedIn posts, or messy spreadsheets here..." oninput="mailStoreDebounceExtractor()"></textarea>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:14px">
+            <div style="display:flex;gap:10px;align-items:center">
+              <button class="btn btn-b" onclick="mailStoreRunExtractor()" style="font-size:12px;padding:8px 18px">&#x26A1; Parse &amp; Audit Leads</button>
+              <span id="ms-extractor-loading" style="display:none;font-size:12px;color:var(--cyan);font-weight:700">&#x23F3; Analyzing...</span>
+            </div>
+            <!-- Live Counter Badges -->
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <span class="badge" style="background:rgba(255,255,255,0.06);color:var(--text);border:1px solid var(--border)">Total: <strong id="ms-ext-stat-total" style="color:var(--text)">0</strong></span>
+              <span class="badge" style="background:rgba(52,211,153,0.15);color:var(--green);border:1px solid rgba(52,211,153,0.3)">&#x2705; Fresh: <strong id="ms-ext-stat-fresh">0</strong></span>
+              <span class="badge" style="background:rgba(248,113,113,0.15);color:var(--red);border:1px solid rgba(248,113,113,0.3)">&#x1F6AB; Sent: <strong id="ms-ext-stat-sent">0</strong></span>
+              <span class="badge" style="background:rgba(96,165,250,0.15);color:var(--blue);border:1px solid rgba(96,165,250,0.3)">&#x1F4EC; Queued: <strong id="ms-ext-stat-queued">0</strong></span>
+              <span class="badge" style="background:rgba(251,191,36,0.15);color:var(--yellow);border:1px solid rgba(251,191,36,0.3)">&#x26A0;&#xFE0F; Collision: <strong id="ms-ext-stat-collision">0</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Extractor Action Toolbar & Results Table -->
+        <div class="card" id="ms-extractor-results-card" style="padding:20px;display:none">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:12px">
+            <div style="font-size:13px;font-weight:800;color:var(--text)">
+              &#x1F3AF; Extracted Leads (<span id="ms-extractor-count-header">0</span> Identified)
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-g" style="font-size:11px" onclick="mailStorePushExtractorToQueue()">&#x26A1; 1-Click Push Fresh to Active Queue</button>
+              <button class="btn btn-b" style="font-size:11px" onclick="mailStoreSaveExtractorRecruiters()">&#x1F4BE; Save to Recruiter CRM</button>
+              <button class="btn btn-ghost" style="font-size:11px" onclick="mailStoreCopyExtractorFresh()">&#x1F4CB; Copy Fresh Only</button>
+              <button class="btn btn-ghost" style="font-size:11px" onclick="mailStoreExportExtractorCSV()">&#x1F4E5; Export Clean CSV</button>
+            </div>
+          </div>
+
+          <div style="overflow-x:auto">
+            <table class="table" style="font-size:12px;width:100%">
+              <thead>
+                <tr>
+                  <th>Lead / Contact</th>
+                  <th>Company</th>
+                  <th>Inferred Role</th>
+                  <th>Deliverability Status</th>
+                  <th>Quality Score</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="ms-extractor-table-body">
+                <tr><td colspan="6" style="text-align:center;color:var(--text-dim);padding:18px">No leads extracted yet. Paste text above to begin.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+
+      <!-- ════════ VIEW 3: FULL SENT HISTORY ARCHIVE ════════ -->
+      <div id="ms-view-history" style="display:none">
+        <div class="card" style="padding:20px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
+            <div>
+              <div style="font-size:14px;font-weight:800;color:var(--text)">&#x1F4DC; Master Sent Email Archive (1,600+ Dispatches)</div>
+              <div style="font-size:11px;color:var(--text-dim)">Complete chronological record with 0ms in-memory search and touchpoint inspection.</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <input id="ms-history-search" class="form-input" placeholder="Search email, company, date..."
+                style="width:240px;height:34px;font-size:12px" oninput="mailStoreDebounceHistory(this.value)" />
+              <button class="btn btn-ghost" onclick="mailStoreLoadHistory(1)" style="padding:5px 12px;font-size:12px">&#x1F504; Refresh</button>
+            </div>
+          </div>
+
+          <div style="overflow-x:auto;margin-bottom:14px">
+            <table class="jobs-table" style="font-size:12px;margin:0">
+              <thead>
+                <tr>
+                  <th>Recipient Email</th>
+                  <th>Company</th>
+                  <th>Date Sent</th>
+                  <th>Dispatch Hour</th>
+                  <th>Open / Click Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ms-history-table-body">
+                <tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-dim)">Loading sent history...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--text-dim)">
+            <div id="ms-history-pagination-info">Showing page 1</div>
+            <div style="display:flex;gap:6px" id="ms-history-pagination-btns"></div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ══════════ AI COLD PITCH STUDIO MODAL ══════════ -->
+  <div id="ms-pitch-modal" class="modal-overlay hidden">
+    <div class="glass" style="max-width:620px;width:94%;background:var(--card-solid);border:1px solid var(--accent);border-radius:18px;padding:24px;box-shadow:var(--shadow-lg);max-height:90vh;overflow-y:auto">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+        <div style="font-size:16px;font-weight:900;color:var(--text);display:flex;align-items:center;gap:8px">
+          <span>&#x2728;</span> AI Cold Outreach Pitch Studio
+        </div>
+        <button class="btn btn-ghost" onclick="document.getElementById('ms-pitch-modal').classList.add('hidden')" style="padding:4px 8px;font-size:12px">&#x2715;</button>
+      </div>
+      <div style="font-size:12px;color:var(--text-dim);margin-bottom:14px">
+        Tailored outreach pitch generated for <strong id="ms-pitch-company-label" style="color:var(--cyan)">Company</strong> with candidate's high-impact backend metrics.
+      </div>
+      <div class="form-group" style="margin-bottom:12px">
+        <label class="form-label">Subject Line</label>
+        <input class="form-input" id="ms-pitch-subject" style="font-size:13px;font-weight:700" />
+      </div>
+      <div class="form-group" style="margin-bottom:14px">
+        <label class="form-label">Outreach Message Body</label>
+        <textarea class="form-textarea" id="ms-pitch-body" style="height:180px;font-size:12px;line-height:1.5"></textarea>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--border);padding-top:14px;flex-wrap:wrap;gap:8px">
+        <button class="btn btn-ghost" onclick="mailStoreCopyCurrentPitch()">&#x1F4CB; Copy to Clipboard</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-b" onclick="mailStoreQueuePitchLead()">&#x1F4E5; Queue in emails.txt</button>
+          <button class="btn btn-g" onclick="mailStoreOpenPitchInComposer()">&#x2709;&#xFE0F; Open in Composer</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- ═══ v7.0: QUICK ACTIONS FAB ═══ -->
@@ -8735,6 +10760,7 @@ html, body {
 </div>
 
 <script>
+var API_BASE = (window.location.protocol === 'file:' || (window.location.port !== '3000' && !window.location.port.startsWith('300'))) ? 'http://localhost:3000' : '';
 // ═══════════════ v6.0 ULTRA JavaScript ═══════════════
 var lastLogLen=0,lastFirstLog='',lastAccKey='',notifiedDone=false,currentFilter='all',allJobs=[],editingFile=null,emailFilesCache=[],charts={},chartjsReady=typeof Chart!=='undefined';
 if('Notification' in window&&Notification.permission==='default')Notification.requestPermission();
@@ -8743,8 +10769,15 @@ if('Notification' in window&&Notification.permission==='default')Notification.re
 function setTheme(t,btn){document.documentElement.setAttribute('data-theme',t);document.querySelectorAll('.t-btn').forEach(function(b){b.classList.remove('active')});if(btn)btn.classList.add('active');try{localStorage.setItem('ra-theme',t)}catch(e){}}
 (function(){try{var t=localStorage.getItem('ra-theme');if(t){document.documentElement.setAttribute('data-theme',t);setTimeout(function(){document.querySelectorAll('.t-btn').forEach(function(b){b.classList.toggle('active',b.textContent.toLowerCase().includes(t))})},100)}}catch(e){}})();
 
+// ══════════ ZERO-LAG RAF & MEDIA QUERY GUARDS ══════════
+window.requestAnimationFrame = window.requestAnimationFrame || function(cb) { return setTimeout(cb, 16); };
+window.cancelAnimationFrame = window.cancelAnimationFrame || function(id) { clearTimeout(id); };
+
 // ══════════ ZERO-LAG 3D TILT ENGINE ══════════
 function init3DTiltEngine(){
+  if(typeof window.matchMedia !== 'function' || window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches || window.innerWidth < 768){
+    return;
+  }
   if(window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches || window.innerWidth < 768){
     return;
   }
@@ -8824,16 +10857,18 @@ function switchTab(name,btn){
     if(typeof loadCooldownStatsUI==='function')loadCooldownStatsUI();
     if(typeof loadABTestDashboardUI==='function')loadABTestDashboardUI();
     if(typeof loadDripQueueUI==='function')loadDripQueueUI();
+    if(typeof loadHomeRoleSections==='function')loadHomeRoleSections();
   }
   if(name==='interviews'){if(typeof loadInterviewsUI==='function')loadInterviewsUI()}
   if(name==='matching'){if(typeof loadCandidateProfileUI==='function')loadCandidateProfileUI();if(typeof loadResumeProfilesUI==='function')loadResumeProfilesUI()}
   if(name==='recruiters'){if(typeof loadRecruitersUI==='function')loadRecruitersUI();if(typeof loadSuppressionUI==='function')loadSuppressionUI();if(typeof loadBlockedDomainsUI==='function')loadBlockedDomainsUI()}
-  if(name==='template'){loadTemplate();loadLeadSelectorOptions();if(typeof loadABTestStudioUI==='function')loadABTestStudioUI();}
+  if(name==='template'){loadTemplate();loadLeadSelectorOptions();if(typeof loadABTestStudioUI==='function')loadABTestStudioUI();if(typeof loadRoleSectionsUI==='function')loadRoleSectionsUI();}
   if(name==='emails'){loadEmailRecordsUI();loadEmailFiles();}
   if(name==='analytics'){loadAnalytics();}
   if(name==='jobs')loadJobs('all');
   if(name==='inbox')loadInboxActivities();
   if(name==='activity'){if(typeof loadCampaignHealthUI==='function')loadCampaignHealthUI();if(typeof loadActivityLogsUI==='function')loadActivityLogsUI()}
+  if(name==='mailstore'){if(typeof loadMailStoreUI==='function')loadMailStoreUI()}
   if(name==='settings'){loadSettings();loadHealthData()}
   setTimeout(init3DTiltEngine, 80);
 }
@@ -8844,7 +10879,7 @@ window.addEventListener('popstate', function(){
 });
 
 // ── Helpers ──
-function fmt(s){if(!s||s<=0)return'\u2014';if(s<60)return s+'s';if(s<3600)return Math.floor(s/60)+'m '+(s%60)+'s';return Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m'}
+function fmt(s){if(!s||s<=0)return'\\u2014';if(s<60)return s+'s';if(s<3600)return Math.floor(s/60)+'m '+(s%60)+'s';return Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m'}
 function statusColor(s){return{sent:'#64748b',viewed:'#60a5fa',interview:'#fbbf24',rejected:'#f87171',offer:'#34d399',replied:'#c084fc'}[s]||'#64748b'}
 function showToast(msg,type){type=type||'info';var t=document.createElement('div');t.className='toast toast-'+type;t.innerHTML=msg;document.body.appendChild(t);requestAnimationFrame(function(){t.classList.add('show')});setTimeout(function(){t.classList.remove('show');setTimeout(function(){t.remove()},300)},3000)}
 function setTxt(id,val){var el=document.getElementById(id);if(el)el.textContent=val}
@@ -8870,11 +10905,11 @@ setTxt('pct',pct);setWidth('bar',pct+'%');setTxt('ps',d.sent);setTxt('pt',d.tota
 if(typeof updateHeaderSparkline==='function')updateHeaderSparkline(d.rate);
 if(typeof pollNotifications==='function')pollNotifications();
 if(typeof loadMilestones==='function')loadMilestones(d.sent);
-var schedTxt=d.scheduledTime?' | \u23F0 '+new Date(d.scheduledTime).toLocaleTimeString():'';
+var schedTxt=d.scheduledTime?' | \\u23F0 '+new Date(d.scheduledTime).toLocaleTimeString():'';
 var resendLabel=d.resendMode?' | Resend: ON':'';
 var gmailLabel=(d.allowGmail!==undefined?d.allowGmail:(d.skipPersonalGmail===false))?' | @gmail: ON':'';
-setTxt('sub','Speed: '+d.speed+' | '+( d.currentAccount||'\u2014')+schedTxt+resendLabel+gmailLabel);
-var rb=document.getElementById('btn-resend-mode');if(rb){rb.textContent=d.resendMode?'\u21BB Resend ON':'\u21BB Resend OFF';rb.className=d.resendMode?'btn btn-y':'btn btn-b'}
+setTxt('sub','Speed: '+d.speed+' | '+( d.currentAccount||'\\u2014')+schedTxt+resendLabel+gmailLabel);
+var rb=document.getElementById('btn-resend-mode');if(rb){rb.textContent=d.resendMode?'\\u21BB Resend ON':'\\u21BB Resend OFF';rb.className=d.resendMode?'btn btn-y':'btn btn-b'}
 var gb=document.getElementById('btn-gmail-mode');if(gb){var allowG=(d.allowGmail!==undefined?d.allowGmail:(d.skipPersonalGmail===false));gb.innerHTML=allowG?'&#x2709; @gmail: ON':'&#x2709; @gmail: OFF';gb.className=allowG?'btn btn-g':'btn btn-b';gb.title=allowG?'Sending to @gmail.com is ENABLED (Click to toggle)':'Sending to @gmail.com is DISABLED (Click to toggle)'}
 var cgb=document.getElementById('btn-camp-gmail');if(cgb){var allowG2=(d.allowGmail!==undefined?d.allowGmail:(d.skipPersonalGmail===false));cgb.textContent=allowG2?'✉️ @gmail: ON':'✉️ @gmail: OFF';cgb.className=allowG2?'btn btn-g':'btn btn-b'}
 var mxb=document.getElementById('btn-mx-shield');if(mxb){var mxOn=(d.inFlightMx!==false);mxb.innerHTML=mxOn?'🛡️ DNS Shield: ON':'🛡️ DNS Shield: OFF';mxb.className=mxOn?'btn btn-g':'btn btn-b';mxb.title=mxOn?'DNS MX Pre-Check is ACTIVE (Click to toggle OFF)':'DNS MX Pre-Check is DISABLED (Click to toggle ON)'}
@@ -8903,8 +10938,8 @@ if(!d.running){
   if(elCamp)elCamp.classList.toggle('active',d.speed===s);
 });
 if(d.activeResume&&document.getElementById('dash-active-resume')){document.getElementById('dash-active-resume').textContent=d.activeResume;}
-var ceEl=document.getElementById('ce');if(ceEl)ceEl.textContent=d.currentEmail||'\u2014';
-var caEl=document.getElementById('ca');if(caEl)caEl.textContent=d.currentAccount||'\u2014';
+var ceEl=document.getElementById('ce');if(ceEl)ceEl.textContent=d.currentEmail||'\\u2014';
+var caEl=document.getElementById('ca');if(caEl)caEl.textContent=d.currentAccount||'\\u2014';
 if(d.accountSentCount&&d.accountSentCount.length){var accKey=d.accountIndex+':'+d.accountSentCount.join(',')+':'+(d.cfgDailyLimit||450);if(accKey!==lastAccKey){lastAccKey=accKey;fetch('/api/accounts/health-score').then(function(r){return r.json()}).then(function(hData){var hMap={};(hData.accounts||[]).forEach(function(a){hMap[a.index]=a.healthScore});var accsEl=document.getElementById('accs');if(accsEl)accsEl.innerHTML=d.accountSentCount.map(function(c,i){var lim=d.cfgDailyLimit||450;var p=Math.min(100,Math.round(c/lim*100));var active=i===d.accountIndex;var score=hMap[i]!==undefined?hMap[i]:100;var scoreCol=score>=80?'var(--green)':score>=50?'var(--yellow)':'var(--red)';return'<div class="acc'+(active?' active':'')+'"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px"><div class="acc-name">'+(active?'▶ ':'')+'Account '+(i+1)+'</div><span style="font-size:10px;font-weight:700;color:'+scoreCol+'">💚 '+score+'% Health</span></div><div class="acc-sent">'+c+' / '+lim+' sent</div><div class="acc-bar"><div class="acc-fill" style="width:'+p+'%"></div></div></div>'}).join('')}).catch(function(){var accsEl=document.getElementById('accs');if(accsEl)accsEl.innerHTML=d.accountSentCount.map(function(c,i){var lim=d.cfgDailyLimit||450;var p=Math.min(100,Math.round(c/lim*100));var active=i===d.accountIndex;return'<div class="acc'+(active?' active':'')+'"><div class="acc-name">'+(active?'▶ ':'')+'Account '+(i+1)+'</div><div class="acc-sent">'+c+' / '+lim+' sent</div><div class="acc-bar"><div class="acc-fill" style="width:'+p+'%"></div></div></div>'}).join('')})}}
 var firstLogTime=d.log&&d.log[0]?(d.log[0].time+':'+d.log[0].msg):'';
 if(d.log&&(d.log.length!==lastLogLen||firstLogTime!==lastFirstLog)){var isFirst=lastLogLen===0;lastLogLen=d.log.length;lastFirstLog=firstLogTime;var lb=document.getElementById('lb');if(lb)lb.innerHTML=d.log.map(function(e,idx){var isLatest=!isFirst&&idx===0;return'<div class="le '+e.type+(isLatest?' new-entry':'')+'"><span class="lt">'+e.time+'</span><span class="lm '+e.type+'">'+escHtml(e.msg)+'</span></div>'}).join('');var lcEl=document.getElementById('lc');if(lcEl)lcEl.textContent=d.log.length+' entries'}
@@ -9064,24 +11099,369 @@ async function toggleAutopilotUI(){
 // ── Template ──
 var _tPreviewTimer=null;
 function tPreviewDebounce(){clearTimeout(_tPreviewTimer);_tPreviewTimer=setTimeout(tPreview,300)}
-function tPreview(){var iframe=document.getElementById('t-preview');if(!iframe)return;var html=document.getElementById('t-html').value;var company=document.getElementById('t-company').value||'ACME Corp';html=html.replace(/\\{company\\}/gi,company).replace(/\\{role\\}/gi,'Python Developer');var doc=iframe.contentDocument||iframe.contentWindow.document;doc.open();doc.write(html);doc.close()}
+function tPreview(){var iframe=document.getElementById('t-preview');if(!iframe)return;var html=document.getElementById('t-html').value;var company=document.getElementById('t-company').value||'ACME Corp';html=html.replace(/\\\\{company\\\\}/gi,company).replace(/\\\\{role\\\\}/gi,'Python Developer');var doc=iframe.contentDocument||iframe.contentWindow.document;doc.open();doc.write(html);doc.close()}
 async function loadTemplate(){try{var d=await(await fetch('/api/template')).json();document.getElementById('t-subject').value=d.subject||'';document.getElementById('t-plain').value=d.plainText||'';document.getElementById('t-html').value=d.html||'';updateSubjectCounter();tPreview()}catch(e){}}
-async function saveTemplate(){try{var r=await fetch('/api/template',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:document.getElementById('t-subject').value,plainText:document.getElementById('t-plain').value,html:document.getElementById('t-html').value})});showToast('\u2705 Template saved!','success')}catch(e){showToast('Error: '+e.message,'error')}}
+async function saveTemplate(){try{var r=await fetch('/api/template',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:document.getElementById('t-subject').value,plainText:document.getElementById('t-plain').value,html:document.getElementById('t-html').value})});showToast('\\u2705 Template saved!','success')}catch(e){showToast('Error: '+e.message,'error')}}
 async function resetTemplate(){try{var d=await(await fetch('/api/template/defaults')).json();document.getElementById('t-subject').value=d.subject;document.getElementById('t-plain').value=d.plainText;document.getElementById('t-html').value=d.html;tPreview();showToast('Template reset to defaults','info')}catch(e){}}
 function updateSubjectCounter(){var el=document.getElementById('t-subject');var counter=document.getElementById('subject-counter');if(!el||!counter)return;var len=el.value.length;counter.textContent=len+' / 60 characters';counter.className='char-counter'+(len>70?' danger':len>55?' warn':'')}
 function insertToken(token){var el=document.activeElement;if(el&&(el.tagName==='TEXTAREA'||el.tagName==='INPUT')){var start=el.selectionStart;var end=el.selectionEnd;el.value=el.value.substring(0,start)+token+el.value.substring(end);el.selectionStart=el.selectionEnd=start+token.length;el.focus()}else{var plain=document.getElementById('t-plain');if(plain){plain.value+=token;plain.focus()}}}
 function setPreviewDevice(device,btn){var iframe=document.getElementById('t-preview');document.querySelectorAll('.dev-btn').forEach(function(b){b.classList.remove('active')});btn.classList.add('active');iframe.style.maxWidth=device==='mobile'?'375px':'100%';iframe.style.margin=device==='mobile'?'0 auto':'0'}
 async function saveToSlot(slot){try{var r=await fetch('/api/templates/slots/'+slot,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:document.getElementById('t-subject').value,plainText:document.getElementById('t-plain').value,html:document.getElementById('t-html').value})});var d=await r.json();if(d.ok)showToast('Saved to Slot '+slot,'success');var el=document.getElementById('slot-status');if(el)el.textContent='Saved to '+slot}catch(e){showToast('Error','error')}}
 async function loadFromSlot(slot){try{var r=await fetch('/api/templates/slots/'+slot);if(!r.ok){showToast('Slot '+slot+' is empty','warn');return}var d=await r.json();document.getElementById('t-subject').value=d.subject||'';document.getElementById('t-plain').value=d.plainText||'';document.getElementById('t-html').value=d.html||'';tPreview();showToast('Loaded from Slot '+slot,'success')}catch(e){showToast('Error','error')}}
-async function sendTestTemplate(){try{var btn=document.getElementById('t-test-btn');btn.disabled=true;btn.textContent='Sending...';var r=await fetch('/api/template/send-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toEmail:document.getElementById('t-test-email').value,testCompany:document.getElementById('t-company').value||'ACME Corp'})});var d=await r.json();showToast(d.ok?'\u2705 Test email sent!':'Error: '+(d.error||'Failed'),'success');btn.disabled=false;btn.textContent='\u{1F4E9} Send Test'}catch(e){showToast('Error: '+e.message,'error');document.getElementById('t-test-btn').disabled=false;document.getElementById('t-test-btn').textContent='\u{1F4E9} Send Test'}}
-async function checkSpamScoreUI(){try{var r=await fetch('/api/template/spam-check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:document.getElementById('t-subject').value,text:document.getElementById('t-plain').value,html:document.getElementById('t-html').value})});var d=await r.json();document.getElementById('spam-score-box').style.display='block';document.getElementById('spam-score-num').textContent=d.score+'%';document.getElementById('spam-score-bar').style.width=d.score+'%';var col=d.score>=90?'var(--green)':d.score>=70?'var(--yellow)':'var(--red)';document.getElementById('spam-score-bar').style.background=col;document.getElementById('spam-score-num').style.color=col;document.getElementById('spam-score-rating').textContent=d.rating;document.getElementById('spam-score-rating').style.color=col;var gb=document.getElementById('spam-grade-badge');if(gb){gb.textContent=d.grade||'A+';gb.style.color=col;}var met=document.getElementById('spam-metrics');if(met){met.innerHTML='<span>🔗 Links: '+(d.linkCount||0)+'</span><span>📄 Text/HTML Ratio: '+(d.htmlRatio!==undefined?d.htmlRatio+'%':'100%')+'</span>';}document.getElementById('spam-score-triggers').innerHTML=d.triggersFound.length>0?'Triggers: '+d.triggersFound.map(function(t){return'<span style="background:rgba(248,113,113,.1);padding:2px 6px;border-radius:4px;margin:2px;display:inline-block;font-size:10px">'+escHtml(t)+'</span>'}).join(''):'<span style="color:var(--green)">\u2705 No spam triggers detected</span>';var tips=document.getElementById('spam-score-tips');if(tips&&d.recommendations){tips.innerHTML=d.recommendations.map(function(rec){return'<div style="background:rgba(255,255,255,0.03);border-left:2px solid '+(d.score>=85?'var(--green)':'var(--yellow)')+';padding:4px 8px;border-radius:4px;color:var(--text)">💡 '+escHtml(rec)+'</div>';}).join('');}}catch(e){showToast('Error: '+e.message,'error')}}
-async function generateAiPersonalizationUI(){try{var btn=document.getElementById('ai-gen-btn');btn.disabled=true;btn.textContent='Generating...';var r=await fetch('/api/ai/personalize',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({company:document.getElementById('ai-test-company').value,context:document.getElementById('ai-test-context').value})});var d=await r.json();document.getElementById('ai-gen-result-box').style.display='block';document.getElementById('ai-gen-text').textContent=d.line||d.error||'No result';btn.disabled=false;btn.textContent='\u2728 Generate'}catch(e){showToast('Error','error');var btn2=document.getElementById('ai-gen-btn');btn2.disabled=false;btn2.textContent='\u2728 Generate'}}
-async function applyIndustryPreset(key){try{var r=await(await fetch('/api/template/presets')).json();if(r[key]){var intro=r[key].intro;var plain=document.getElementById('t-plain');plain.value=plain.value.replace(/I am a Python Developer.*?\\./,intro);tPreview();showToast('Applied: '+r[key].name,'success')}}catch(e){}}
+async function sendTestTemplate(){try{var btn=document.getElementById('t-test-btn');btn.disabled=true;btn.textContent='Sending...';var r=await fetch('/api/template/send-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toEmail:document.getElementById('t-test-email').value,testCompany:document.getElementById('t-company').value||'ACME Corp'})});var d=await r.json();showToast(d.ok?'\\u2705 Test email sent!':'Error: '+(d.error||'Failed'),'success');btn.disabled=false;btn.textContent='\\u{1F4E9} Send Test'}catch(e){showToast('Error: '+e.message,'error');document.getElementById('t-test-btn').disabled=false;document.getElementById('t-test-btn').textContent='\\u{1F4E9} Send Test'}}
+async function checkSpamScoreUI(){try{var r=await fetch('/api/template/spam-check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:document.getElementById('t-subject').value,text:document.getElementById('t-plain').value,html:document.getElementById('t-html').value})});var d=await r.json();document.getElementById('spam-score-box').style.display='block';document.getElementById('spam-score-num').textContent=d.score+'%';document.getElementById('spam-score-bar').style.width=d.score+'%';var col=d.score>=90?'var(--green)':d.score>=70?'var(--yellow)':'var(--red)';document.getElementById('spam-score-bar').style.background=col;document.getElementById('spam-score-num').style.color=col;document.getElementById('spam-score-rating').textContent=d.rating;document.getElementById('spam-score-rating').style.color=col;var gb=document.getElementById('spam-grade-badge');if(gb){gb.textContent=d.grade||'A+';gb.style.color=col;}var met=document.getElementById('spam-metrics');if(met){met.innerHTML='<span>🔗 Links: '+(d.linkCount||0)+'</span><span>📄 Text/HTML Ratio: '+(d.htmlRatio!==undefined?d.htmlRatio+'%':'100%')+'</span>';}document.getElementById('spam-score-triggers').innerHTML=d.triggersFound.length>0?'Triggers: '+d.triggersFound.map(function(t){return'<span style="background:rgba(248,113,113,.1);padding:2px 6px;border-radius:4px;margin:2px;display:inline-block;font-size:10px">'+escHtml(t)+'</span>'}).join(''):'<span style="color:var(--green)">\\u2705 No spam triggers detected</span>';var tips=document.getElementById('spam-score-tips');if(tips&&d.recommendations){tips.innerHTML=d.recommendations.map(function(rec){return'<div style="background:rgba(255,255,255,0.03);border-left:2px solid '+(d.score>=85?'var(--green)':'var(--yellow)')+';padding:4px 8px;border-radius:4px;color:var(--text)">💡 '+escHtml(rec)+'</div>';}).join('');}}catch(e){showToast('Error: '+e.message,'error')}}
+async function generateAiPersonalizationUI(){try{var btn=document.getElementById('ai-gen-btn');btn.disabled=true;btn.textContent='Generating...';var r=await fetch('/api/ai/personalize',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({company:document.getElementById('ai-test-company').value,context:document.getElementById('ai-test-context').value})});var d=await r.json();document.getElementById('ai-gen-result-box').style.display='block';document.getElementById('ai-gen-text').textContent=d.line||d.error||'No result';btn.disabled=false;btn.textContent='\\u2728 Generate'}catch(e){showToast('Error','error');var btn2=document.getElementById('ai-gen-btn');btn2.disabled=false;btn2.textContent='\\u2728 Generate'}}
+async function applyIndustryPreset(key){try{var r=await(await fetch('/api/template/presets')).json();if(r[key]){var intro=r[key].intro;var plain=document.getElementById('t-plain');plain.value=plain.value.replace(/I am a Python Developer.*?\\\\./,intro);tPreview();showToast('Applied: '+r[key].name,'success')}}catch(e){}}
+
+// ═══════════════ GENTLE MULTI-ROLE RECRUITER OUTREACH HUB (HOME) ═══════════════
+var _homeRoleSections = [];
+var _homeActiveSectionId = 'python_developer';
+
+async function loadHomeRoleSections() {
+  try {
+    var res = await fetch('/api/sections');
+    var data = await res.json();
+    if (!data.ok) return;
+    _homeRoleSections = data.sections || [];
+    _homeActiveSectionId = data.activeSectionId || 'python_developer';
+    renderHomeRoleSectionsUI(_homeRoleSections, _homeActiveSectionId);
+  } catch (err) {
+    console.error('Error loading home role sections:', err);
+  }
+}
+
+function renderHomeRoleSectionsUI(sections, activeId) {
+  var grid = document.getElementById('home-role-cards-grid');
+  if (!grid) return;
+
+  var activeSec = sections.find(function(s) { return s.id === activeId; }) || sections[0];
+  if (!activeSec) return;
+
+  var iconEl = document.getElementById('home-active-icon');
+  if (iconEl) iconEl.textContent = activeSec.icon;
+
+  var trackBadge = document.getElementById('home-active-track-badge');
+  if (trackBadge) {
+    trackBadge.textContent = '● Active: ' + activeSec.name;
+    trackBadge.style.color = activeSec.color;
+    trackBadge.style.background = activeSec.color + '22';
+    trackBadge.style.borderColor = activeSec.color + '55';
+  }
+
+  var glowBar = document.getElementById('home-role-glow-bar');
+  if (glowBar) {
+    glowBar.style.background = 'linear-gradient(90deg, ' + activeSec.color + ', #818cf8)';
+  }
+
+  var senderInput = document.getElementById('home-sender-email-input');
+  if (senderInput && document.activeElement !== senderInput) {
+    senderInput.value = activeSec.senderEmail || 'milinchaware9@gmail.com';
+  }
+
+  var resumeName = document.getElementById('home-active-resume-name');
+  if (resumeName) resumeName.textContent = activeSec.effectiveResume || activeSec.resumeFile;
+
+  var queueName = document.getElementById('home-active-queue-name');
+  if (queueName) queueName.textContent = activeSec.emailFile;
+
+  var leadsBadge = document.getElementById('home-leads-count-badge');
+  if (leadsBadge) {
+    leadsBadge.textContent = activeSec.leadCount + ' Leads Ready';
+    leadsBadge.style.background = activeSec.leadCount > 0 ? 'rgba(52,211,153,0.18)' : 'rgba(255,255,255,0.06)';
+    leadsBadge.style.color = activeSec.leadCount > 0 ? '#34d399' : 'var(--text-dim)';
+  }
+
+  var launchBtn = document.getElementById('btn-home-launch-role');
+  if (launchBtn) {
+    launchBtn.textContent = '🚀 Send Outreach for ' + activeSec.name + ' (' + activeSec.leadCount + ' Leads)';
+  }
+
+  var cardsHtml = sections.map(function(sec) {
+    var isActive = (sec.id === activeId);
+    var borderCss = isActive 
+      ? 'border: 2px solid ' + sec.color + '; box-shadow: 0 0 20px ' + sec.color + '33; background: linear-gradient(135deg, ' + sec.color + '22, rgba(15,23,42,0.95));'
+      : 'border: 1px solid rgba(255,255,255,0.08); background: rgba(15,23,42,0.6);';
+
+    return '<div class="card card-3d" style="margin:0; padding:16px; border-radius:14px; cursor:pointer; position:relative; transition:all 0.22s cubic-bezier(0.16,1,0.3,1); ' + borderCss + '" onclick="switchHomeRoleSection(\'' + sec.id + '\')">' +
+      '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:10px;">' +
+        '<div style="display:flex; align-items:center; gap:10px;">' +
+          '<span style="font-size:26px;">' + sec.icon + '</span>' +
+          '<div>' +
+            '<div style="font-size:14px; font-weight:800; color:' + (isActive ? '#fff' : 'var(--text)') + ';">' + escHtml(sec.name) + '</div>' +
+            '<div style="font-size:10.5px; color:' + sec.color + '; font-weight:700; margin-top:2px;">' + escHtml(sec.badge) + '</div>' +
+          '</div>' +
+        '</div>' +
+        (isActive 
+          ? '<span style="font-size:10px; font-weight:800; padding:3px 9px; border-radius:12px; background:' + sec.color + '; color:#000;">ACTIVE</span>'
+          : '<button class="btn btn-ghost" style="padding:2px 8px; font-size:10px; border-color:rgba(255,255,255,0.15);" onclick="event.stopPropagation(); switchHomeRoleSection(\'' + sec.id + '\')">Select</button>') +
+      '</div>' +
+      '<div style="font-size:11px; color:var(--text-dim); margin-bottom:12px; height:32px; overflow:hidden; line-height:1.4;" title="' + escAttr(sec.subject) + '">' +
+        escHtml(sec.subject) +
+      '</div>' +
+      '<div style="display:flex; justify-content:space-between; align-items:center; font-size:10.5px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.06);">' +
+        '<span style="color:var(--text-secondary); display:flex; align-items:center; gap:4px;" title="Target PDF Resume">' +
+          (sec.resumeExists ? '📄' : '⚠️') + ' <span style="font-family:var(--mono); font-size:10px; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escHtml(sec.effectiveResume) + '</span>' +
+        '</span>' +
+        '<span style="font-family:var(--mono); font-weight:700; color:' + (sec.leadCount > 0 ? 'var(--green)' : 'var(--text-dim)') + ';">' + sec.leadCount + ' Leads</span>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+
+  grid.innerHTML = cardsHtml;
+
+  var subjPre = document.getElementById('home-pitch-subject-preview');
+  var bodyPre = document.getElementById('home-pitch-body-preview');
+  if (subjPre) subjPre.textContent = 'Subject: ' + (activeSec.subject || '');
+  if (bodyPre) bodyPre.textContent = activeSec.plainText || '';
+}
+
+async function switchHomeRoleSection(sectionId) {
+  try {
+    var res = await fetch('/api/sections/active', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sectionId: sectionId })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      _homeActiveSectionId = sectionId;
+      var sec = data.activeSection;
+      showToast('🎯 Switched to ' + sec.icon + ' ' + sec.name + ' profile (' + (data.leadCount || 0) + ' leads ready)', 'success');
+      loadHomeRoleSections();
+      if (typeof loadRoleSectionsUI === 'function') loadRoleSectionsUI();
+      if (typeof pollState === 'function') pollState();
+    } else {
+      showToast('Error: ' + (data.error || 'Failed to switch track'), 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+async function saveSectionSenderUI() {
+  var input = document.getElementById('home-sender-email-input');
+  if (!input || !input.value.trim()) {
+    showToast('Please enter a valid sender email address', 'error');
+    return;
+  }
+  var senderEmail = input.value.trim();
+  try {
+    var res = await fetch('/api/sections/' + _homeActiveSectionId, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ senderEmail: senderEmail })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      showToast('💾 Saved sender email for this role: ' + senderEmail, 'success');
+      loadHomeRoleSections();
+    } else {
+      showToast('Error: ' + (data.error || 'Failed to save sender'), 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+async function launchActiveRoleOutreachUI() {
+  var sec = _homeRoleSections.find(function(s) { return s.id === _homeActiveSectionId; });
+  var name = sec ? sec.name : 'Selected Role';
+  if (!confirm('Start recruiter outreach campaign for ' + name + ' using ' + (sec ? sec.effectiveResume : 'attached resume') + '?')) {
+    return;
+  }
+
+  try {
+    var res = await fetch('/api/sections/launch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sectionId: _homeActiveSectionId })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      showToast('🚀 Outreach campaign active for ' + name + ' (' + data.total + ' leads)!', 'success');
+      if (typeof pollState === 'function') pollState();
+    } else {
+      showToast('Error: ' + (data.error || 'Failed to launch outreach'), 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+async function sendSectionTestUI() {
+  var dest = prompt('Enter destination email for test preview:', 'milinchaware9@gmail.com');
+  if (!dest) return;
+
+  try {
+    showToast('🧪 Sending live test email to ' + dest + '...', 'info');
+    var res = await fetch('/api/sections/send-test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sectionId: _homeActiveSectionId, toEmail: dest })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      showToast('✅ Test email sent to ' + dest + '! Check your inbox.', 'success');
+    } else {
+      showToast('Error: ' + (data.error || 'Failed to send test'), 'error');
+    }
+  } catch (err) {
+    showToast('Error: ' + err.message, 'error');
+  }
+}
+
+function togglePitchPreviewDrawer() {
+  var drawer = document.getElementById('home-pitch-preview-drawer');
+  if (!drawer) return;
+  drawer.style.display = drawer.style.display === 'none' ? 'block' : 'none';
+}
+
+async function openLeadsDrawer() {
+  var modal = document.getElementById('home-leads-editor-modal');
+  var title = document.getElementById('leads-modal-title');
+  var txt = document.getElementById('leads-modal-textarea');
+  var status = document.getElementById('leads-modal-count-status');
+  if (!modal || !txt) return;
+
+  var sec = _homeRoleSections.find(function(s) { return s.id === _homeActiveSectionId; });
+  if (title && sec) title.textContent = 'Edit Recipient Queue: ' + sec.name + ' (' + sec.emailFile + ')';
+
+  try {
+    var res = await fetch('/api/sections/' + _homeActiveSectionId + '/leads');
+    var data = await res.json();
+    txt.value = data.leadsText || '';
+    if (status) status.textContent = (data.count || 0) + ' valid leads detected in file';
+    modal.style.display = 'flex';
+  } catch (err) {
+    showToast('Error loading leads: ' + err.message, 'error');
+  }
+}
+
+function closeLeadsDrawer() {
+  var modal = document.getElementById('home-leads-editor-modal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function saveLeadsDrawer() {
+  var txt = document.getElementById('leads-modal-textarea');
+  if (!txt) return;
+
+  try {
+    var res = await fetch('/api/sections/' + _homeActiveSectionId + '/leads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leadsText: txt.value })
+    });
+    var data = await res.json();
+    if (data.ok) {
+      showToast('💾 Saved ' + data.leadCount + ' leads to role queue!', 'success');
+      closeLeadsDrawer();
+      loadHomeRoleSections();
+      if (typeof pollState === 'function') pollState();
+    } else {
+      showToast('Error: ' + (data.error || 'Failed to save leads'), 'error');
+    }
+  } catch (err) {
+    showToast('Error saving leads: ' + err.message, 'error');
+  }
+}
+
+// ── 4 Multi-Track Role Sections Client Logic ──
+var _roleSectionsCache = [];
+var _activeSectionId = 'python_developer';
+
+async function loadRoleSectionsUI() {
+  try {
+    var r = await fetch('/api/sections');
+    var d = await r.json();
+    if (!d.ok) return;
+    _roleSectionsCache = d.sections || [];
+    _activeSectionId = d.activeSectionId || 'python_developer';
+    renderRoleSections(_roleSectionsCache, _activeSectionId);
+  } catch (e) {
+    console.error('Error loading role sections:', e);
+  }
+}
+
+function renderRoleSections(sections, activeId) {
+  var grid = document.getElementById('role-sections-grid');
+  if (!grid) return;
+
+  var badge = document.getElementById('role-track-badge');
+  var activeSec = sections.find(function(s) { return s.id === activeId; }) || sections[0];
+  if (badge && activeSec) {
+    badge.textContent = 'Active Track: ' + activeSec.name;
+    badge.style.color = activeSec.color;
+    badge.style.borderColor = activeSec.color + '66';
+    badge.style.background = activeSec.color + '22';
+  }
+
+  var html = sections.map(function(sec) {
+    var isActive = (sec.id === activeId);
+    var borderStyle = isActive 
+      ? 'border: 2px solid ' + sec.color + '; box-shadow: 0 0 16px ' + sec.color + '33; background: linear-gradient(135deg, ' + sec.color + '18, rgba(15,23,42,0.9));'
+      : 'border: 1px solid rgba(255,255,255,0.1); background: rgba(30,41,59,0.55);';
+
+    return '<div class="card card-3d" style="margin:0; padding:14px; border-radius:10px; cursor:pointer; position:relative; transition:all 0.2s ease; ' + borderStyle + '" onclick="switchRoleSectionUI(\'' + sec.id + '\')">' +
+      '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">' +
+        '<div style="display:flex; align-items:center; gap:8px;">' +
+          '<span style="font-size:22px;">' + sec.icon + '</span>' +
+          '<div>' +
+            '<div style="font-size:13px; font-weight:800; color:' + (isActive ? '#fff' : 'var(--text)') + ';">' + escHtml(sec.name) + '</div>' +
+            '<div style="font-size:10px; color:' + sec.color + '; font-weight:700;">' + escHtml(sec.badge) + '</div>' +
+          '</div>' +
+        '</div>' +
+        (isActive 
+          ? '<span style="font-size:9px; font-weight:800; padding:2px 8px; border-radius:10px; background:' + sec.color + '; color:#000;">ACTIVE</span>'
+          : '<button class="btn btn-ghost" style="padding:2px 8px; font-size:10px; border-color:rgba(255,255,255,0.15);" onclick="event.stopPropagation(); switchRoleSectionUI(\'' + sec.id + '\')">Select</button>') +
+      '</div>' +
+      '<div style="font-size:11px; color:var(--text-dim); margin-bottom:10px; height:34px; overflow:hidden; line-height:1.4;" title="' + escAttr(sec.subject) + '">' +
+        escHtml(sec.subject) +
+      '</div>' +
+      '<div style="display:flex; justify-content:space-between; align-items:center; font-size:10px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.06);">' +
+        '<span style="color:var(--text-dim);" title="Attached Resume">' + (sec.resumeExists ? '📄' : '⚠️') + ' ' + escHtml(sec.effectiveResume) + '</span>' +
+        '<span style="font-family:var(--mono); font-weight:700; color:' + (sec.leadCount > 0 ? 'var(--green)' : 'var(--text-dim)') + ';">' + sec.leadCount + ' Leads</span>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+
+  grid.innerHTML = html;
+}
+
+async function switchRoleSectionUI(sectionId) {
+  try {
+    var r = await fetch('/api/sections/active', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sectionId: sectionId })
+    });
+    var d = await r.json();
+    if (d.ok) {
+      _activeSectionId = sectionId;
+      var sec = d.activeSection;
+      showToast('🎯 Switched Track: ' + sec.icon + ' ' + sec.name + ' — Template & Resume Loaded', 'success');
+
+      // Populate template editor immediately
+      if (sec.subject) document.getElementById('t-subject').value = sec.subject;
+      if (sec.plainText) document.getElementById('t-plain').value = sec.plainText;
+      if (sec.html) document.getElementById('t-html').value = sec.html;
+      updateSubjectCounter();
+      tPreview();
+
+      // Refresh section cards UI
+      loadRoleSectionsUI();
+    } else {
+      showToast('Error: ' + (d.error || 'Failed to switch section'), 'error');
+    }
+  } catch (e) {
+    showToast('Error: ' + e.message, 'error');
+  }
+}
 
 // ── Emails ──
 async function loadEmailFiles(){try{var d=await(await fetch('/api/emails')).json();setTxt('e-sent-count',d.sentCount||0);emailFilesCache=d.files;var list=document.getElementById('file-list');list.innerHTML=d.files.map(function(f){return'<div class="file-item'+(editingFile===f.name?' active':'')+'" data-fname="'+escAttr(f.name)+'" onclick="selectFile(this.dataset.fname)"><span style="font-weight:700;font-size:12px">'+escHtml(f.name)+'</span><span style="font-size:10px;color:var(--text-dim)">'+f.count+' emails</span></div>'}).join('');if(!editingFile&&d.files.length>0){var pref=d.files.find(function(f){return f.name==='emails.txt'})||d.files.find(function(f){return f.count>0})||d.files[0];selectFile(pref.name)}}catch(e){}}
 function selectFile(name){editingFile=name;setTxt('e-editing-name',name);var f=emailFilesCache.find(function(x){return x.name===name});if(f)document.getElementById('e-content').value=f.content;document.querySelectorAll('.file-item').forEach(function(el){el.classList.toggle('active',el.textContent.includes(name))})}
-async function saveEmailFile(){if(!editingFile)return;try{await fetch('/api/emails/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:editingFile,content:document.getElementById('e-content').value})});showToast('\u2705 '+editingFile+' saved!','success');loadEmailFiles()}catch(e){showToast('Error','error')}}
+async function saveEmailFile(){if(!editingFile)return;try{await fetch('/api/emails/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:editingFile,content:document.getElementById('e-content').value})});showToast('\\u2705 '+editingFile+' saved!','success');loadEmailFiles()}catch(e){showToast('Error','error')}}
 async function newBatchFile(){try{var r=await fetch('/api/emails/new-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:''})});var d=await r.json();showToast('Created '+d.filename,'success');editingFile=d.filename;loadEmailFiles()}catch(e){}}
 async function clearSentLog(){if(!confirm('Clear sent log? All emails will be re-sent next run.'))return;try{await fetch('/api/emails/clear-log',{method:'POST'});showToast('Sent log cleared','warn');loadEmailFiles()}catch(e){}}
 function dzOver(e){e.preventDefault();document.getElementById('email-drop').classList.add('drag-active')}
@@ -9089,11 +11469,11 @@ function dzLeave(){document.getElementById('email-drop').classList.remove('drag-
 function dzDrop(e){e.preventDefault();document.getElementById('email-drop').classList.remove('drag-active');var file=e.dataTransfer.files[0];if(file)readDroppedFile(file)}
 function fileInputChange(e){if(e.target.files[0])readDroppedFile(e.target.files[0])}
 function readDroppedFile(file){var reader=new FileReader();reader.onload=function(e){document.getElementById('e-content').value=e.target.result;editingFile=file.name;setTxt('e-editing-name',file.name);showToast('Loaded '+file.name,'info')};reader.readAsText(file)}
-async function validateCurrentEmailFile(){try{var r=await fetch('/api/emails/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:document.getElementById('e-content').value})});var d=await r.json();var box=document.getElementById('val-report');box.style.display='block';box.innerHTML='\u2705 Valid: '+d.validCount+' | Errors: '+d.syntaxErrors.length+' | Dupes: '+d.duplicates.length+' | Already sent: '+d.alreadySent.length;showToast('Validation complete','info')}catch(e){}}
-async function cleanCurrentEmailFile(){try{var r=await fetch('/api/emails/clean',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:document.getElementById('e-content').value})});var d=await r.json();if(d.ok){document.getElementById('e-content').value=d.cleanedContent;showToast('\u2728 Cleaned: '+d.count+' valid, removed '+d.removedDuplicates+' dupes','success')}}catch(e){}}
+async function validateCurrentEmailFile(){try{var r=await fetch('/api/emails/validate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:document.getElementById('e-content').value})});var d=await r.json();var box=document.getElementById('val-report');box.style.display='block';box.innerHTML='\\u2705 Valid: '+d.validCount+' | Errors: '+d.syntaxErrors.length+' | Dupes: '+d.duplicates.length+' | Already sent: '+d.alreadySent.length;showToast('Validation complete','info')}catch(e){}}
+async function cleanCurrentEmailFile(){try{var r=await fetch('/api/emails/clean',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content:document.getElementById('e-content').value})});var d=await r.json();if(d.ok){document.getElementById('e-content').value=d.cleanedContent;showToast('\\u2728 Cleaned: '+d.count+' valid, removed '+d.removedDuplicates+' dupes','success')}}catch(e){}}
 async function checkInbox(){ if(typeof checkInboxUI==='function') return checkInboxUI(); }
-async function verifySingleEmailUI(){try{var btn=document.getElementById('v-verify-btn');if(btn)btn.disabled=true;var inp=document.getElementById('v-email-input');if(!inp||!inp.value)return;var r=await fetch('/api/verifier/single',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:inp.value})});var d=await r.json();var box=document.getElementById('v-result-box');if(box){box.style.display='block';box.innerHTML='<span style="color:'+(d.valid?'var(--green)':'var(--red)')+'">'+( d.valid?'\u2705 Valid':'\u274C Invalid')+'</span> \u2014 '+escHtml(d.reason||d.status);}if(btn)btn.disabled=false}catch(e){var btn2=document.getElementById('v-verify-btn');if(btn2)btn2.disabled=false;}}
-async function discoverLeadsUI(){try{var btn=document.getElementById('lead-find-btn');if(btn)btn.disabled=true;var domInp=document.getElementById('lead-domain-input');var compInp=document.getElementById('lead-company-input');var r=await fetch('/api/leads/discover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:domInp?domInp.value:'',company:compInp?compInp.value:''})});var d=await r.json();var box=document.getElementById('lead-results-box');if(box){box.style.display='block';box.innerHTML='<div>MX: '+(d.hasMx?'\u2705 Active ('+escHtml(d.mxHost)+')':'\u274C None')+'</div>'+(d.leads||[]).map(function(l){return'<div style="margin-top:4px">'+escHtml(l.email)+' <button class="btn btn-ghost" style="padding:2px 6px;font-size:9px" data-email="'+escAttr(l.email)+'" data-company="'+escAttr(l.company)+'" onclick="appendLead(this.dataset.email,this.dataset.company)">+ Add</button></div>'}).join('');}if(btn)btn.disabled=false}catch(e){var btn2=document.getElementById('lead-find-btn');if(btn2)btn2.disabled=false;}}
+async function verifySingleEmailUI(){try{var btn=document.getElementById('v-verify-btn');if(btn)btn.disabled=true;var inp=document.getElementById('v-email-input');if(!inp||!inp.value)return;var r=await fetch('/api/verifier/single',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:inp.value})});var d=await r.json();var box=document.getElementById('v-result-box');if(box){box.style.display='block';box.innerHTML='<span style="color:'+(d.valid?'var(--green)':'var(--red)')+'">'+( d.valid?'\\u2705 Valid':'\\u274C Invalid')+'</span> \\u2014 '+escHtml(d.reason||d.status);}if(btn)btn.disabled=false}catch(e){var btn2=document.getElementById('v-verify-btn');if(btn2)btn2.disabled=false;}}
+async function discoverLeadsUI(){try{var btn=document.getElementById('lead-find-btn');if(btn)btn.disabled=true;var domInp=document.getElementById('lead-domain-input');var compInp=document.getElementById('lead-company-input');var r=await fetch('/api/leads/discover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:domInp?domInp.value:'',company:compInp?compInp.value:''})});var d=await r.json();var box=document.getElementById('lead-results-box');if(box){box.style.display='block';box.innerHTML='<div>MX: '+(d.hasMx?'\\u2705 Active ('+escHtml(d.mxHost)+')':'\\u274C None')+'</div>'+(d.leads||[]).map(function(l){return'<div style="margin-top:4px">'+escHtml(l.email)+' <button class="btn btn-ghost" style="padding:2px 6px;font-size:9px" data-email="'+escAttr(l.email)+'" data-company="'+escAttr(l.company)+'" onclick="appendLead(this.dataset.email,this.dataset.company)">+ Add</button></div>'}).join('');}if(btn)btn.disabled=false}catch(e){var btn2=document.getElementById('lead-find-btn');if(btn2)btn2.disabled=false;}}
 async function appendLead(email,company){try{await fetch('/api/leads/append',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({leads:[{email:email,company:company}]})});showToast('Added '+email,'success')}catch(e){}}
 
 // ── Analytics (Optimized Zero-Lag Bundle Architecture) ──
@@ -9484,30 +11864,30 @@ function openFollowupModal(id){
   var fid=document.getElementById('fu-job-id');if(fid)fid.value=id;
   setTxt('fu-subtitle',(j.company||'Company')+' ('+(j.email||'')+')');
   var fsub=document.getElementById('fu-subject');if(fsub)fsub.value='Following up: Python Developer Position — '+(j.company||'');
-  var fbody=document.getElementById('fu-body');if(fbody)fbody.value='Dear Hiring Manager at '+(j.company||'Company')+',\\n\\nI hope this email finds you well. I am following up on my application for the Python Developer Position.\\n\\nBest regards,\\nMilin Chaware\\n7620369988';
+  var fbody=document.getElementById('fu-body');if(fbody)fbody.value='Dear Hiring Manager at '+(j.company||'Company')+',\\\\n\\\\nI hope this email finds you well. I am following up on my application for the Python Developer Position.\\\\n\\\\nBest regards,\\\\nMilin Chaware\\\\n7620369988';
   var fmodal=document.getElementById('followup-modal');if(fmodal)fmodal.classList.remove('hidden');
 }
-async function sendFollowupSubmit(){try{var btn=document.getElementById('fu-send-btn');btn.disabled=true;var r=await fetch('/api/jobs/send-followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jobId:document.getElementById('fu-job-id').value,customSubject:document.getElementById('fu-subject').value,customBody:document.getElementById('fu-body').value})});var d=await r.json();showToast(d.ok?'\u2705 Follow-up sent!':'Error: '+(d.error||'Failed'),d.ok?'success':'error');document.getElementById('followup-modal').classList.add('hidden');btn.disabled=false;loadJobs('all')}catch(e){showToast('Error','error');document.getElementById('fu-send-btn').disabled=false}}
-async function sendDirectEmailSubmit(){try{var btn=document.getElementById('ds-send-btn');btn.disabled=true;btn.textContent='Sending...';var r=await fetch('/api/send-direct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toEmail:document.getElementById('ds-email').value,company:document.getElementById('ds-company').value,role:document.getElementById('ds-role').value,customSubject:document.getElementById('ds-subject').value,customBody:document.getElementById('ds-body').value})});var d=await r.json();showToast(d.ok?(d.skipped?d.message:'\u2705 Direct email sent!'):'Error: '+(d.error||'Failed'),d.ok?'success':'error');document.getElementById('direct-send-modal').classList.add('hidden');btn.disabled=false;btn.textContent='\u{1F680} Send'}catch(e){showToast('Error','error');var b2=document.getElementById('ds-send-btn');b2.disabled=false;b2.textContent='\u{1F680} Send'}}
-async function scheduleCampaignSubmit(){try{var r=await fetch('/api/schedule',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delayMinutes:document.getElementById('sched-delay').value,targetTime:document.getElementById('sched-datetime').value})});var d=await r.json();if(d.ok){showToast('\u23F0 Scheduled: '+d.executeAt,'success');document.getElementById('schedule-modal').classList.add('hidden')}else showToast(d.error||'Invalid','error')}catch(e){}}
+async function sendFollowupSubmit(){try{var btn=document.getElementById('fu-send-btn');btn.disabled=true;var r=await fetch('/api/jobs/send-followup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jobId:document.getElementById('fu-job-id').value,customSubject:document.getElementById('fu-subject').value,customBody:document.getElementById('fu-body').value})});var d=await r.json();showToast(d.ok?'\\u2705 Follow-up sent!':'Error: '+(d.error||'Failed'),d.ok?'success':'error');document.getElementById('followup-modal').classList.add('hidden');btn.disabled=false;loadJobs('all')}catch(e){showToast('Error','error');document.getElementById('fu-send-btn').disabled=false}}
+async function sendDirectEmailSubmit(){try{var btn=document.getElementById('ds-send-btn');btn.disabled=true;btn.textContent='Sending...';var r=await fetch('/api/send-direct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toEmail:document.getElementById('ds-email').value,company:document.getElementById('ds-company').value,role:document.getElementById('ds-role').value,customSubject:document.getElementById('ds-subject').value,customBody:document.getElementById('ds-body').value})});var d=await r.json();showToast(d.ok?(d.skipped?d.message:'\\u2705 Direct email sent!'):'Error: '+(d.error||'Failed'),d.ok?'success':'error');document.getElementById('direct-send-modal').classList.add('hidden');btn.disabled=false;btn.textContent='\\u{1F680} Send'}catch(e){showToast('Error','error');var b2=document.getElementById('ds-send-btn');b2.disabled=false;b2.textContent='\\u{1F680} Send'}}
+async function scheduleCampaignSubmit(){try{var r=await fetch('/api/schedule',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delayMinutes:document.getElementById('sched-delay').value,targetTime:document.getElementById('sched-datetime').value})});var d=await r.json();if(d.ok){showToast('\\u23F0 Scheduled: '+d.executeAt,'success');document.getElementById('schedule-modal').classList.add('hidden')}else showToast(d.error||'Invalid','error')}catch(e){}}
 async function cancelScheduleSubmit(){try{await fetch('/api/schedule',{method:'DELETE'});showToast('Schedule cancelled','warn');document.getElementById('schedule-modal').classList.add('hidden')}catch(e){}}
-async function triggerDripCheckManual(){try{showToast('\u26A1 Processing follow-ups...','info');var r=await fetch('/api/jobs/drip/check',{method:'POST'});var d=await r.json();showToast('\u2705 Processed '+d.processed+'/'+d.totalEligible+' follow-ups','success');loadJobs('all')}catch(e){showToast('Error: '+e.message,'error')}}
+async function triggerDripCheckManual(){try{showToast('\\u26A1 Processing follow-ups...','info');var r=await fetch('/api/jobs/drip/check',{method:'POST'});var d=await r.json();showToast('\\u2705 Processed '+d.processed+'/'+d.totalEligible+' follow-ups','success');loadJobs('all')}catch(e){showToast('Error: '+e.message,'error')}}
 
 // ── Settings ──
 async function loadSettings(){try{var d=await(await fetch('/api/settings')).json();document.getElementById('s-speed').value=d.speed||'medium';if(document.getElementById('s-concurrency'))document.getElementById('s-concurrency').value=d.concurrency||2;document.getElementById('s-limit').value=d.dailyLimitPerAccount;document.getElementById('s-retries').value=d.maxRetries;document.getElementById('s-retry-delay').value=d.retryDelay;document.getElementById('s-autopause').value=d.autoPauseConsecutiveFailures;document.getElementById('s-resend-sent').checked=d.resendSentEmails;if(document.getElementById('s-skip-gmail'))document.getElementById('s-skip-gmail').checked=d.skipPersonalGmail!==false;document.getElementById('s-sound-enabled').checked=d.enableSoundAlerts;document.getElementById('s-attachment').value=d.attachment||'';document.getElementById('s-attach-enabled').checked=d.attachmentEnabled;document.getElementById('s-biz-enabled').checked=d.onlySendInBusinessHours;document.getElementById('s-biz-start').value=d.businessStartHour;document.getElementById('s-biz-end').value=d.businessEndHour;document.getElementById('s-biz-weekends').checked=d.skipWeekends;document.getElementById('s-webhook-url').value=d.webhookUrl||'';document.getElementById('s-webhook-enabled').checked=d.enableWebhookAlerts;document.getElementById('s-jitter-enabled').checked=d.enableHumanJitter;document.getElementById('s-gemini-key').value=d.geminiApiKey||'';document.getElementById('s-telegram-token').value=d.telegramBotToken||'';document.getElementById('s-telegram-chatid').value=d.telegramChatId||'';document.getElementById('s-tracking-url').value=d.trackingBaseUrl||'';document.getElementById('s-drip-enabled').checked=d.autoDripFollowup;document.getElementById('s-imap-poll-enabled').checked=d.autoImapPoll!==false;document.getElementById('s-ai-subject').checked=d.aiSubjectRotation!==false;if(document.getElementById('s-autopilot-enabled'))document.getElementById('s-autopilot-enabled').checked=d.autopilot!==false;if(document.getElementById('s-auto-mx-send'))document.getElementById('s-auto-mx-send').checked=d.autoVerifyMxOnSend!==false;if(document.getElementById('s-auto-personalize-leads'))document.getElementById('s-auto-personalize-leads').checked=d.autoPersonalizeLeads!==false;if(document.getElementById('s-auto-drip-interval'))document.getElementById('s-auto-drip-interval').value=d.autoDripIntervalMinutes||30;
 var accs=document.getElementById('s-accounts');if(accs)accs.innerHTML=(d.accounts||[]).map(function(a,i){return'<div style="padding:8px 12px;background:rgba(0,0,0,.15);border:1px solid var(--border);border-radius:8px;margin-bottom:4px;font-size:11px"><strong>Account '+(i+1)+':</strong> '+escHtml(a.gmailAddress)+'</div>'}).join('');
 var inboxSel=document.getElementById('inbox-account');if(inboxSel)inboxSel.innerHTML=(d.accounts||[]).map(function(a,i){return'<option value="'+i+'">'+escHtml(a.gmailAddress)+'</option>'}).join('');if(typeof detectResumePdf==='function')detectResumePdf();}catch(e){}}
 async function saveSettings(){try{
-var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({speed:document.getElementById('s-speed').value,concurrency:parseInt(document.getElementById('s-concurrency')?.value)||2,dailyLimitPerAccount:parseInt(document.getElementById('s-limit').value),maxRetries:parseInt(document.getElementById('s-retries').value),retryDelay:parseInt(document.getElementById('s-retry-delay').value),attachment:document.getElementById('s-attachment').value,attachmentEnabled:document.getElementById('s-attach-enabled').checked,resendSentEmails:document.getElementById('s-resend-sent').checked,skipPersonalGmail:document.getElementById('s-skip-gmail')?document.getElementById('s-skip-gmail').checked:true,autoPauseConsecutiveFailures:parseInt(document.getElementById('s-autopause').value),enableSoundAlerts:document.getElementById('s-sound-enabled').checked,onlySendInBusinessHours:document.getElementById('s-biz-enabled').checked,businessStartHour:parseInt(document.getElementById('s-biz-start').value),businessEndHour:parseInt(document.getElementById('s-biz-end').value),skipWeekends:document.getElementById('s-biz-weekends').checked,webhookUrl:document.getElementById('s-webhook-url').value,enableWebhookAlerts:document.getElementById('s-webhook-enabled').checked,enableHumanJitter:document.getElementById('s-jitter-enabled').checked,geminiApiKey:document.getElementById('s-gemini-key').value,telegramBotToken:document.getElementById('s-telegram-token').value,telegramChatId:document.getElementById('s-telegram-chatid').value,trackingBaseUrl:document.getElementById('s-tracking-url').value,autoDripFollowup:document.getElementById('s-drip-enabled').checked,autoImapPoll:document.getElementById('s-imap-poll-enabled').checked,autopilot:document.getElementById('s-autopilot-enabled')?document.getElementById('s-autopilot-enabled').checked:true,autoVerifyMxOnSend:document.getElementById('s-auto-mx-send')?document.getElementById('s-auto-mx-send').checked:true,autoPersonalizeLeads:document.getElementById('s-auto-personalize-leads')?document.getElementById('s-auto-personalize-leads').checked:true,autoDripIntervalMinutes:parseInt(document.getElementById('s-auto-drip-interval')?.value)||30})});showToast('\u2705 Settings saved!','success');await tick();}catch(e){showToast('Error','error')}}
+var r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({speed:document.getElementById('s-speed').value,concurrency:parseInt(document.getElementById('s-concurrency')?.value)||2,dailyLimitPerAccount:parseInt(document.getElementById('s-limit').value),maxRetries:parseInt(document.getElementById('s-retries').value),retryDelay:parseInt(document.getElementById('s-retry-delay').value),attachment:document.getElementById('s-attachment').value,attachmentEnabled:document.getElementById('s-attach-enabled').checked,resendSentEmails:document.getElementById('s-resend-sent').checked,skipPersonalGmail:document.getElementById('s-skip-gmail')?document.getElementById('s-skip-gmail').checked:true,autoPauseConsecutiveFailures:parseInt(document.getElementById('s-autopause').value),enableSoundAlerts:document.getElementById('s-sound-enabled').checked,onlySendInBusinessHours:document.getElementById('s-biz-enabled').checked,businessStartHour:parseInt(document.getElementById('s-biz-start').value),businessEndHour:parseInt(document.getElementById('s-biz-end').value),skipWeekends:document.getElementById('s-biz-weekends').checked,webhookUrl:document.getElementById('s-webhook-url').value,enableWebhookAlerts:document.getElementById('s-webhook-enabled').checked,enableHumanJitter:document.getElementById('s-jitter-enabled').checked,geminiApiKey:document.getElementById('s-gemini-key').value,telegramBotToken:document.getElementById('s-telegram-token').value,telegramChatId:document.getElementById('s-telegram-chatid').value,trackingBaseUrl:document.getElementById('s-tracking-url').value,autoDripFollowup:document.getElementById('s-drip-enabled').checked,autoImapPoll:document.getElementById('s-imap-poll-enabled').checked,autopilot:document.getElementById('s-autopilot-enabled')?document.getElementById('s-autopilot-enabled').checked:true,autoVerifyMxOnSend:document.getElementById('s-auto-mx-send')?document.getElementById('s-auto-mx-send').checked:true,autoPersonalizeLeads:document.getElementById('s-auto-personalize-leads')?document.getElementById('s-auto-personalize-leads').checked:true,autoDripIntervalMinutes:parseInt(document.getElementById('s-auto-drip-interval')?.value)||30})});showToast('\\u2705 Settings saved!','success');await tick();}catch(e){showToast('Error','error')}}
 
-async function testSmtp(){try{var btn=document.getElementById('s-test-btn');btn.disabled=true;var r=await fetch('/api/test-smtp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toEmail:document.getElementById('s-test-email').value})});var d=await r.json();showToast(d.ok?'\u2705 Test sent!':'Error: '+d.error,d.ok?'success':'error');btn.disabled=false}catch(e){showToast('Error','error');document.getElementById('s-test-btn').disabled=false}}
-async function testWebhook(){try{var r=await fetch('/api/webhook/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:document.getElementById('s-webhook-url').value})});var d=await r.json();showToast(d.ok?'\u{1F514} Webhook test sent!':'Error: '+(d.error||'Failed'),d.ok?'success':'error')}catch(e){showToast('Error','error')}}
-async function runAccountDiagnostic(){try{var btn=document.getElementById('diag-btn');btn.disabled=true;btn.textContent='Running...';var r=await fetch('/api/accounts/verify',{method:'POST'});var d=await r.json();var box=document.getElementById('diag-results');box.style.display='block';box.innerHTML=d.results.map(function(a){return'<div style="padding:8px 12px;background:rgba(0,0,0,.15);border:1px solid var(--border);border-radius:8px;margin-bottom:4px;font-size:11px"><span style="color:'+(a.status==='ok'?'var(--green)':'var(--red)')+';font-weight:700">'+(a.status==='ok'?'\u2705':'\u274C')+'</span> '+escHtml(a.gmailAddress)+': '+escHtml(a.message)+'</div>'}).join('');btn.disabled=false;btn.textContent='\u{1FA7A} Health Check'}catch(e){document.getElementById('diag-btn').disabled=false;document.getElementById('diag-btn').textContent='\u{1FA7A} Health Check'}}
+async function testSmtp(){try{var btn=document.getElementById('s-test-btn');btn.disabled=true;var r=await fetch('/api/test-smtp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toEmail:document.getElementById('s-test-email').value})});var d=await r.json();showToast(d.ok?'\\u2705 Test sent!':'Error: '+d.error,d.ok?'success':'error');btn.disabled=false}catch(e){showToast('Error','error');document.getElementById('s-test-btn').disabled=false}}
+async function testWebhook(){try{var r=await fetch('/api/webhook/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:document.getElementById('s-webhook-url').value})});var d=await r.json();showToast(d.ok?'\\u{1F514} Webhook test sent!':'Error: '+(d.error||'Failed'),d.ok?'success':'error')}catch(e){showToast('Error','error')}}
+async function runAccountDiagnostic(){try{var btn=document.getElementById('diag-btn');btn.disabled=true;btn.textContent='Running...';var r=await fetch('/api/accounts/verify',{method:'POST'});var d=await r.json();var box=document.getElementById('diag-results');box.style.display='block';box.innerHTML=d.results.map(function(a){return'<div style="padding:8px 12px;background:rgba(0,0,0,.15);border:1px solid var(--border);border-radius:8px;margin-bottom:4px;font-size:11px"><span style="color:'+(a.status==='ok'?'var(--green)':'var(--red)')+';font-weight:700">'+(a.status==='ok'?'\\u2705':'\\u274C')+'</span> '+escHtml(a.gmailAddress)+': '+escHtml(a.message)+'</div>'}).join('');btn.disabled=false;btn.textContent='\\u{1FA7A} Health Check'}catch(e){document.getElementById('diag-btn').disabled=false;document.getElementById('diag-btn').textContent='\\u{1FA7A} Health Check'}}
 function saveAiSubjectSetting(checked){fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({aiSubjectRotation:checked})})}
 async function detectResumePdf(){var el=document.getElementById('s-attach-pdfs');el.style.display='block';el.innerHTML='<span style="font-size:11px;color:var(--text-dim)">Scanning folder for PDF profiles...</span>';try{var res=await fetch('/api/resumes');var d=await res.json();if(!d.ok||!d.resumes||!d.resumes.length){el.innerHTML='<span style="font-size:11px;color:var(--yellow)">No .pdf files found in project root</span>';return;}el.innerHTML='<div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">'+d.resumes.map(function(r){var isAct=r.isCurrent;return '<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:'+(isAct?'rgba(99,102,241,0.18)':'rgba(255,255,255,0.03)')+';border:1px solid '+(isAct?'var(--accent)':'var(--border)')+';border-radius:8px;font-size:12px"><div style="display:flex;align-items:center;gap:8px"><span>'+(isAct?'📄⭐':'📄')+'</span><div><strong style="color:'+(isAct?'var(--accent)':'var(--text)')+'">'+escHtml(r.filename)+'</strong><div style="font-size:10px;color:var(--text-dim)">'+r.sizeKb+' • '+r.mtime+(isAct?' • <span style="color:var(--green);font-weight:700">Active Profile</span>':'')+'</div></div></div><button class="btn '+(isAct?'btn-ghost':'btn-b')+'" style="padding:4px 10px;font-size:11px" data-rfn="' + escAttr(r.filename) + '" onclick="selectResumeProfile(this.dataset.rfn)">' + (isAct?'Active':'Select') + '</button></div>';}).join('')+'</div>';}catch(e){el.innerHTML='<span style="font-size:11px;color:var(--red)">Failed to scan: '+escHtml(e.message)+'</span>';}}
 async function selectResumeProfile(fn){try{var r=await fetch('/api/resumes/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:fn})});var d=await r.json();if(d.ok){document.getElementById('s-attachment').value=d.path;var el=document.getElementById('dash-active-resume');if(el)el.textContent=fn;showToast('📄 Active resume profile set to: '+fn,'success');detectResumePdf();}else{showToast('Error: '+(d.error||'Failed'),'error');}}catch(e){showToast('Failed to select resume','error');}}
-async function importBackupFile(event){try{var file=event.target.files[0];if(!file)return;var text=await file.text();var data=JSON.parse(text);var r=await fetch('/api/backup/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});var d=await r.json();showToast(d.ok?'\u2705 Backup restored!':'Error','success')}catch(e){showToast('Error: '+e.message,'error')}}
-async function testTelegramAlertUI(){try{showToast('\u{1F4F1} Sending test alert...','info');var r=await fetch('/api/telegram/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:'\u{1F680} <b>ResumeAuto v6.0</b>\\nTelegram integration active!'})});var d=await r.json();showToast(d.ok?'\u{1F4F1} Test sent!':'Error: '+(d.error||'Check settings'),d.ok?'success':'error')}catch(e){showToast('Error','error')}}
+async function importBackupFile(event){try{var file=event.target.files[0];if(!file)return;var text=await file.text();var data=JSON.parse(text);var r=await fetch('/api/backup/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});var d=await r.json();showToast(d.ok?'\\u2705 Backup restored!':'Error','success')}catch(e){showToast('Error: '+e.message,'error')}}
+async function testTelegramAlertUI(){try{showToast('\\u{1F4F1} Sending test alert...','info');var r=await fetch('/api/telegram/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:'\\u{1F680} <b>ResumeAuto v6.0</b>\\\\nTelegram integration active!'})});var d=await r.json();showToast(d.ok?'\\u{1F4F1} Test sent!':'Error: '+(d.error||'Check settings'),d.ok?'success':'error')}catch(e){showToast('Error','error')}}
 
 // ── Health Monitor ──
 async function loadHealthData(){try{var d=await(await fetch('/api/health')).json();setTxt('h-uptime',d.uptimeFormatted||'--');setTxt('h-memory',d.memory.heapUsed+'MB ('+d.memory.pct+'%)');setTxt('h-accounts',d.smtp.accounts);setTxt('h-sent-today',d.campaign.sentToday);setTxt('h-total-ever',d.campaign.totalEver);setTxt('h-jobs',d.campaign.jobsTracked)}catch(e){}}
@@ -9515,26 +11895,26 @@ async function loadHealthData(){try{var d=await(await fetch('/api/health')).json
 // ── Command Palette ──
 var cmdCommands=[
 {icon:'🤖',label:'Toggle Autopilot Mode',action:function(){toggleAutopilotUI()}},
-{icon:'\u25B6',label:'Resume Campaign',action:function(){ctrl('resume');showToast('Resuming...','info')}},
-{icon:'\u23F8',label:'Pause Campaign',action:function(){ctrl('pause');showToast('Paused','warn')}},
-{icon:'\u23F9',label:'Stop Campaign',action:function(){if(confirm('Stop?'))ctrl('stop')}},
-{icon:'\u21BB',label:'Reload Queue',action:function(){ctrl('reload');showToast('Reloaded','info')}},
-{icon:'\u2709',label:'Toggle Send to @gmail.com Leads',action:function(){toggleGmailMode()}},
+{icon:'\\u25B6',label:'Resume Campaign',action:function(){ctrl('resume');showToast('Resuming...','info')}},
+{icon:'\\u23F8',label:'Pause Campaign',action:function(){ctrl('pause');showToast('Paused','warn')}},
+{icon:'\\u23F9',label:'Stop Campaign',action:function(){if(confirm('Stop?'))ctrl('stop')}},
+{icon:'\\u21BB',label:'Reload Queue',action:function(){ctrl('reload');showToast('Reloaded','info')}},
+{icon:'\\u2709',label:'Toggle Send to @gmail.com Leads',action:function(){toggleGmailMode()}},
 {icon:'🥷',label:'Set Speed: STEALTH (15-38s Human Mimic)',action:function(){spd('stealth')}},
 {icon:'📥',label:'Import CSV / LinkedIn Leads',action:function(){openImportCsvModal()}},
 {icon:'📄',label:'Switch Resume Profile',action:function(){switchTab('settings',document.getElementById('tab-settings'));detectResumePdf()}},
 {icon:'⚡',label:'Set Speed: TURBO (Ultra-Fast 200ms)',action:function(){spd('turbo')}},
 {icon:'⚡',label:'Set Speed: FAST (500ms)',action:function(){spd('fast')}},
-{icon:'\u{1F680}',label:'Go to Dashboard',action:function(){switchTab('dashboard',document.getElementById('tab-dashboard'))}},
-{icon:'\u{1F4DD}',label:'Go to Template',action:function(){switchTab('template',document.getElementById('tab-template'))}},
-{icon:'\u{1F48C}',label:'Go to Emails',action:function(){switchTab('emails',document.getElementById('tab-emails'))}},
-{icon:'\u{1F4CA}',label:'Go to Analytics',action:function(){switchTab('analytics',document.getElementById('tab-analytics'))}},
-{icon:'\u{1F4CB}',label:'Go to Jobs',action:function(){switchTab('jobs',document.getElementById('tab-jobs'))}},
-{icon:'\u2699',label:'Go to Settings',action:function(){switchTab('settings',document.getElementById('tab-settings'))}},
-{icon:'\u26A1',label:'Send Direct Email',action:function(){document.getElementById('direct-send-modal').classList.remove('hidden')}},
-{icon:'\u23F0',label:'Schedule Campaign',action:function(){document.getElementById('schedule-modal').classList.remove('hidden')}},
-{icon:'\u{1F4E5}',label:'Export Log',action:function(){window.location.href='/api/log/export'}},
-{icon:'\u{1F4E5}',label:'Export CSV',action:function(){window.location.href='/api/jobs-export-csv'}},
+{icon:'\\u{1F680}',label:'Go to Dashboard',action:function(){switchTab('dashboard',document.getElementById('tab-dashboard'))}},
+{icon:'\\u{1F4DD}',label:'Go to Template',action:function(){switchTab('template',document.getElementById('tab-template'))}},
+{icon:'\\u{1F48C}',label:'Go to Emails',action:function(){switchTab('emails',document.getElementById('tab-emails'))}},
+{icon:'\\u{1F4CA}',label:'Go to Analytics',action:function(){switchTab('analytics',document.getElementById('tab-analytics'))}},
+{icon:'\\u{1F4CB}',label:'Go to Jobs',action:function(){switchTab('jobs',document.getElementById('tab-jobs'))}},
+{icon:'\\u2699',label:'Go to Settings',action:function(){switchTab('settings',document.getElementById('tab-settings'))}},
+{icon:'\\u26A1',label:'Send Direct Email',action:function(){document.getElementById('direct-send-modal').classList.remove('hidden')}},
+{icon:'\\u23F0',label:'Schedule Campaign',action:function(){document.getElementById('schedule-modal').classList.remove('hidden')}},
+{icon:'\\u{1F4E5}',label:'Export Log',action:function(){window.location.href='/api/log/export'}},
+{icon:'\\u{1F4E5}',label:'Export CSV',action:function(){window.location.href='/api/jobs-export-csv'}},
 ];
 var cmdActiveIdx=0;
 function toggleCmdPalette(){var el=document.getElementById('cmd-palette');el.classList.toggle('hidden');if(!el.classList.contains('hidden')){document.getElementById('cmd-input').value='';filterCommands('');document.getElementById('cmd-input').focus();cmdActiveIdx=0;highlightCmd()}}
@@ -11716,12 +14096,12 @@ function onComposerTemplateChangeUI(){
   if(!bodyEl) return;
 
   var templates = {
-    recruiter_outreach: "Hi {{recruiter_name}},\\n\\nI'm {{candidate_name}} — a Senior Python Backend Developer with {{experience}} of production experience in building scalable REST APIs and data processing systems.\\n\\nI am interested in developer opportunities at {{company}}. My core stack includes {{skills}}.\\n\\nI am available to join immediately (zero notice period). My resume is attached.\\n\\nBest regards,\\n{{candidate_name}}\\n+91 7620369988",
-    job_application: "Dear Hiring Team at {{company}},\\n\\nI am writing to formally express my interest in the {{job_title}} position.\\n\\nWith {{experience}} of hands-on experience in {{skills}}, I have architected high-performance APIs and data pipelines that handle millions of requests reliably.\\n\\nI would appreciate the chance to discuss how my skill set aligns with {{company}}'s needs.\\n\\nRegards,\\n{{candidate_name}}",
-    followup: "Hi {{recruiter_name}},\\n\\nI wanted to follow up on my application for the {{job_title}} role at {{company}} submitted earlier.\\n\\nI remain very keen on this opportunity and would be glad to provide any additional information or work samples.\\n\\nBest,\\n{{candidate_name}}",
-    referral: "Hi {{recruiter_name}},\\n\\nI hope you're having a great week. I noticed an open {{job_title}} position at {{company}} and believe my {{experience}} in {{skills}} makes me a strong fit.\\n\\nWould you be open to connecting or referring my profile to the hiring manager?\\n\\nBest,\\n{{candidate_name}}",
-    interview_followup: "Dear {{recruiter_name}},\\n\\nThank you for taking the time to speak with me today about the {{job_title}} role at {{company}}.\\n\\nI really enjoyed learning more about the team's engineering roadmap and remain very enthusiastic about contributing with my expertise in {{skills}}.\\n\\nLooking forward to next steps!\\n\\nSincerely,\\n{{candidate_name}}",
-    thank_you: "Hi {{recruiter_name}},\\n\\nThank you so much for coordinating the interview discussions today for {{company}}.\\n\\nI appreciate the team's time and insights, and I am excited about the potential to build impactful systems together.\\n\\nBest regards,\\n{{candidate_name}}"
+    recruiter_outreach: "Hi {{recruiter_name}},\\\\n\\\\nI'm {{candidate_name}} — a Senior Python Backend Developer with {{experience}} of production experience in building scalable REST APIs and data processing systems.\\\\n\\\\nI am interested in developer opportunities at {{company}}. My core stack includes {{skills}}.\\\\n\\\\nI am available to join immediately (zero notice period). My resume is attached.\\\\n\\\\nBest regards,\\\\n{{candidate_name}}\\\\n+91 7620369988",
+    job_application: "Dear Hiring Team at {{company}},\\\\n\\\\nI am writing to formally express my interest in the {{job_title}} position.\\\\n\\\\nWith {{experience}} of hands-on experience in {{skills}}, I have architected high-performance APIs and data pipelines that handle millions of requests reliably.\\\\n\\\\nI would appreciate the chance to discuss how my skill set aligns with {{company}}'s needs.\\\\n\\\\nRegards,\\\\n{{candidate_name}}",
+    followup: "Hi {{recruiter_name}},\\\\n\\\\nI wanted to follow up on my application for the {{job_title}} role at {{company}} submitted earlier.\\\\n\\\\nI remain very keen on this opportunity and would be glad to provide any additional information or work samples.\\\\n\\\\nBest,\\\\n{{candidate_name}}",
+    referral: "Hi {{recruiter_name}},\\\\n\\\\nI hope you're having a great week. I noticed an open {{job_title}} position at {{company}} and believe my {{experience}} in {{skills}} makes me a strong fit.\\\\n\\\\nWould you be open to connecting or referring my profile to the hiring manager?\\\\n\\\\nBest,\\\\n{{candidate_name}}",
+    interview_followup: "Dear {{recruiter_name}},\\\\n\\\\nThank you for taking the time to speak with me today about the {{job_title}} role at {{company}}.\\\\n\\\\nI really enjoyed learning more about the team's engineering roadmap and remain very enthusiastic about contributing with my expertise in {{skills}}.\\\\n\\\\nLooking forward to next steps!\\\\n\\\\nSincerely,\\\\n{{candidate_name}}",
+    thank_you: "Hi {{recruiter_name}},\\\\n\\\\nThank you so much for coordinating the interview discussions today for {{company}}.\\\\n\\\\nI appreciate the team's time and insights, and I am excited about the potential to build impactful systems together.\\\\n\\\\nBest regards,\\\\n{{candidate_name}}"
   };
 
   bodyEl.value = templates[val] || templates.recruiter_outreach;
@@ -11755,12 +14135,12 @@ function updateComposerPreviewContentUI(){
   var company = to.includes('@') ? to.split('@')[1].split('.')[0].toUpperCase() : 'Company';
 
   var text = bodyEl.value
-    .replace(/\{\{recruiter_name\}\}/gi, 'Hiring Manager')
-    .replace(/\{\{company\}\}/gi, company)
-    .replace(/\{\{job_title\}\}/gi, 'Senior Python Developer')
-    .replace(/\{\{candidate_name\}\}/gi, 'Milin Chaware')
-    .replace(/\{\{experience\}\}/gi, '4+ Years')
-    .replace(/\{\{skills\}\}/gi, 'Python, Django, FastAPI, PostgreSQL, Redis');
+    .replace(/\\{\\{recruiter_name\\}\\}/gi, 'Hiring Manager')
+    .replace(/\\{\\{company\\}\\}/gi, company)
+    .replace(/\\{\\{job_title\\}\\}/gi, 'Senior Python Developer')
+    .replace(/\\{\\{candidate_name\\}\\}/gi, 'Milin Chaware')
+    .replace(/\\{\\{experience\\}\\}/gi, '4+ Years')
+    .replace(/\\{\\{skills\\}\\}/gi, 'Python, Django, FastAPI, PostgreSQL, Redis');
 
   box.innerHTML = '<div style="white-space:pre-wrap;line-height:1.6">' + escHtml(text) + '</div>';
 }
@@ -11936,8 +14316,8 @@ async function generateABHooksUI() {
           '<div style="flex:1"><span style="font-size:10px;font-weight:700;color:var(--accent);text-transform:uppercase">' + escHtml(s.style) + ': </span>' +
           '<span style="font-size:11px;color:var(--text)">' + escHtml(s.subject) + '</span></div>' +
           '<div style="display:flex;gap:4px">' +
-            '<button class="btn btn-ghost" style="padding:2px 6px;font-size:10px" onclick="applyABHook(' + idx + ', \'A\')">Use A</button>' +
-            '<button class="btn btn-ghost" style="padding:2px 6px;font-size:10px" onclick="applyABHook(' + idx + ', \'B\')">Use B</button>' +
+            '<button class="btn btn-ghost" style="padding:2px 6px;font-size:10px" onclick="applyABHook(' + idx + ', \\'A\\')">Use A</button>' +
+            '<button class="btn btn-ghost" style="padding:2px 6px;font-size:10px" onclick="applyABHook(' + idx + ', \\'B\\')">Use B</button>' +
           '</div>' +
         '</div>';
       }).join('');
@@ -12120,8 +14500,8 @@ async function loadDripQueueUI() {
           '</div>' +
         '</div>' +
         '<div style="display:flex;gap:4px;align-items:center">' +
-          '<button class="btn btn-g" style="padding:3px 8px;font-size:10px;font-weight:700" onclick="sendSingleDripUI(\'' + escAttr(id) + '\')" title="Send this follow-up immediately">⚡ Send</button>' +
-          '<button class="btn btn-ghost" style="padding:3px 6px;font-size:10px" onclick="toggleDripLeadUI(\'' + escAttr(id) + '\', ' + stopped + ')" title="' + (stopped ? 'Resume sequence' : 'Pause sequence') + '">' +
+          '<button class="btn btn-g" style="padding:3px 8px;font-size:10px;font-weight:700" onclick="sendSingleDripUI(\\'' + escAttr(id) + '\\')" title="Send this follow-up immediately">⚡ Send</button>' +
+          '<button class="btn btn-ghost" style="padding:3px 6px;font-size:10px" onclick="toggleDripLeadUI(\\'' + escAttr(id) + '\\', ' + stopped + ')" title="' + (stopped ? 'Resume sequence' : 'Pause sequence') + '">' +
             (stopped ? '▶️' : '⏸️') +
           '</button>' +
         '</div>' +
@@ -12194,8 +14574,10 @@ async function pollWorkerTelemetryUI(){
     var d = await res.json();
     var statusEl = document.getElementById('worker-status-text');
     var queueEl = document.getElementById('worker-queue-text');
+    var shieldEl = document.getElementById('shield-count-text');
     if(statusEl) statusEl.textContent = '● ' + d.status;
     if(queueEl) queueEl.textContent = d.queueSize;
+    if(shieldEl && d.totalProtected !== undefined) shieldEl.textContent = d.totalProtected + ' Active';
     if(document.getElementById('panel-dashboard') && document.getElementById('panel-dashboard').classList.contains('active')) {
       if(typeof loadABTestDashboardUI === 'function') loadABTestDashboardUI();
     }
@@ -12203,6 +14585,1158 @@ async function pollWorkerTelemetryUI(){
 }
 setInterval(pollWorkerTelemetryUI, 5000);
 pollWorkerTelemetryUI();
+
+// ══════════════ ULTRA MAIL STORE & SENT INTELLIGENCE ENGINE ══════════════
+var _msLookupTimer = null;
+var _msHistoryTimer = null;
+var _msHistoryPage = 1;
+var _msBatchResults = null;
+var _msBatchFilter = 'all';
+var _msLookupCache = new Map();
+var _msAbortController = null;
+var _msCurrentLeadData = null;
+
+function loadMailStoreUI() {
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  fetch(baseUrl + '/api/email-check?email=')
+    .then(function(r) { return r.json(); })
+    .then(function(d) {
+      if (!d.ok) return;
+      var elSent = document.getElementById('ms-stat-sent');
+      var elRec = document.getElementById('ms-stat-recruiters');
+      var elQueue = document.getElementById('ms-stat-queue');
+      if (elSent) elSent.textContent = (d.totalSent || 0).toLocaleString();
+      if (elRec) elRec.textContent = (d.totalRecruiters || 0).toLocaleString();
+      if (elQueue) elQueue.textContent = (d.totalQueue || 0).toLocaleString();
+    })
+    .catch(function(err) {
+      console.warn('Mail store stats error:', err);
+    });
+
+  var curSubTab = window._msActiveSubTab || 'single';
+  if (curSubTab === 'history') {
+    mailStoreLoadHistory(1);
+  }
+}
+
+function mailStoreSwitchSubTab(tab) {
+  window._msActiveSubTab = tab;
+  var views = {
+    single: document.getElementById('ms-view-single'),
+    batch: document.getElementById('ms-view-batch'),
+    extractor: document.getElementById('ms-view-extractor'),
+    history: document.getElementById('ms-view-history')
+  };
+  var btns = {
+    single: document.getElementById('ms-subtab-single'),
+    batch: document.getElementById('ms-subtab-batch'),
+    extractor: document.getElementById('ms-subtab-extractor'),
+    history: document.getElementById('ms-subtab-history')
+  };
+
+  Object.keys(views).forEach(function(k) {
+    if (views[k]) views[k].style.display = (k === tab) ? 'block' : 'none';
+    if (btns[k]) {
+      btns[k].className = (k === tab) ? 'btn btn-b' : 'btn btn-ghost';
+    }
+  });
+
+  if (tab === 'history') {
+    mailStoreLoadHistory(1);
+  }
+}
+
+function mailStoreInspectQuick(email) {
+  mailStoreSwitchSubTab('single');
+  var inp = document.getElementById('ms-single-input');
+  if (inp) inp.value = email;
+  mailStoreSingleLookup(email);
+}
+
+function mailStoreDebounceSingle(val) {
+  var query = (val || '').trim().toLowerCase();
+  var timingEl = document.getElementById('ms-live-timing');
+
+  // Check 0ms client-side cache immediately
+  if (_msLookupCache.has(query)) {
+    if (timingEl) timingEl.textContent = '⚡ 0ms Instant Cache Hit';
+    mailStoreRenderSingleVerdict(_msLookupCache.get(query));
+    return;
+  }
+
+  if (timingEl) timingEl.textContent = '⏳ Querying in-memory index...';
+  if (_msLookupTimer) clearTimeout(_msLookupTimer);
+  _msLookupTimer = setTimeout(function() {
+    mailStoreSingleLookup(val);
+  }, 180);
+}
+
+async function mailStoreSingleLookup(query) {
+  query = (query || '').trim();
+  var verdictBox = document.getElementById('ms-single-verdict');
+  var detailsBox = document.getElementById('ms-single-details');
+  var storeCard = document.getElementById('ms-single-store-card');
+  var timingEl = document.getElementById('ms-live-timing');
+
+  if (!query) {
+    if (verdictBox) verdictBox.style.display = 'none';
+    if (detailsBox) detailsBox.style.display = 'none';
+    if (storeCard) storeCard.style.display = 'none';
+    if (timingEl) timingEl.textContent = '⚡ 0ms Client Cache Active';
+    _msCurrentLeadData = null;
+    return;
+  }
+
+  var lower = query.toLowerCase();
+  if (_msLookupCache.has(lower)) {
+    if (timingEl) timingEl.textContent = '⚡ 0ms Instant Cache Hit';
+    mailStoreRenderSingleVerdict(_msLookupCache.get(lower));
+    return;
+  }
+
+  // Abort previous in-flight request if user is typing fast
+  if (_msAbortController) {
+    try { _msAbortController.abort(); } catch(e){}
+  }
+  _msAbortController = new AbortController();
+
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  var t0 = performance.now();
+  try {
+    var res = await fetch(baseUrl + '/api/email-check?email=' + encodeURIComponent(query), {
+      signal: _msAbortController.signal
+    });
+    var d = await res.json();
+    var elapsed = Math.round(performance.now() - t0);
+    if (timingEl) timingEl.textContent = '⚡ ' + elapsed + 'ms In-Memory Latency';
+
+    if (!d.ok) return;
+
+    // Cache result
+    _msLookupCache.set(lower, d);
+    if (_msLookupCache.size > 200) {
+      var firstKey = _msLookupCache.keys().next().value;
+      _msLookupCache.delete(firstKey);
+    }
+
+    mailStoreRenderSingleVerdict(d);
+  } catch(e) {
+    if (e.name !== 'AbortError') {
+      console.error('Mail store lookup error:', e);
+    }
+  }
+}
+
+function mailStoreRenderSingleVerdict(d) {
+  _msCurrentLeadData = d;
+  var verdictBox = document.getElementById('ms-single-verdict');
+  var detailsBox = document.getElementById('ms-single-details');
+  var storeCard = document.getElementById('ms-single-store-card');
+
+  if (verdictBox) {
+    verdictBox.style.display = 'block';
+    var bg = 'rgba(13,19,36,0.85)';
+    var borderColor = 'var(--border)';
+    var icon = '🔍';
+    var titleColor = 'var(--text)';
+    var verdictTitle = 'AUDIT RESULT';
+
+    if (d.verdict === 'ALREADY_SENT') {
+      bg = 'linear-gradient(135deg, rgba(248,113,113,0.15), rgba(220,38,38,0.08))';
+      borderColor = 'rgba(248,113,113,0.45)';
+      icon = '🚫';
+      titleColor = 'var(--red)';
+      verdictTitle = 'ALREADY SENT TO THIS EMAIL!';
+    } else if (d.verdict === 'FRESH') {
+      bg = 'linear-gradient(135deg, rgba(52,211,153,0.15), rgba(5,150,105,0.08))';
+      borderColor = 'rgba(52,211,153,0.45)';
+      icon = '✅';
+      titleColor = 'var(--green)';
+      verdictTitle = '100% FRESH LEAD — SAFE TO CONTACT!';
+    } else if (d.verdict === 'SAME_DOMAIN_CONTACTED') {
+      bg = 'linear-gradient(135deg, rgba(251,191,36,0.15), rgba(217,119,6,0.08))';
+      borderColor = 'rgba(251,191,36,0.45)';
+      icon = '⚠️';
+      titleColor = 'var(--yellow)';
+      verdictTitle = 'SAME COMPANY CONTACTED (COLLEAGUE ACTIVE)';
+    } else if (d.verdict === 'QUEUED') {
+      bg = 'linear-gradient(135deg, rgba(96,165,250,0.15), rgba(37,99,235,0.08))';
+      borderColor = 'rgba(96,165,250,0.45)';
+      icon = '📬';
+      titleColor = 'var(--blue)';
+      verdictTitle = 'ALREADY IN SENDING QUEUE';
+    } else if (d.verdict === 'BLOCKED') {
+      bg = 'linear-gradient(135deg, rgba(248,113,113,0.2), rgba(153,27,27,0.14))';
+      borderColor = 'rgba(248,113,113,0.55)';
+      icon = '⛔';
+      titleColor = 'var(--red)';
+      verdictTitle = 'BLOCKED / SUPPRESSED EMAIL';
+    }
+
+    var scoreColor = (d.qualityScore >= 80) ? 'var(--green)' : ((d.qualityScore >= 60) ? 'var(--yellow)' : 'var(--red)');
+
+    verdictBox.innerHTML =
+      '<div style="background:' + bg + ';border:1px solid ' + borderColor + ';border-radius:16px;padding:22px;display:flex;align-items:flex-start;gap:18px;box-shadow:0 10px 30px rgba(0,0,0,0.3)">' +
+        '<div style="font-size:38px;line-height:1">' + icon + '</div>' +
+        '<div style="flex:1">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">' +
+            '<div style="font-size:16px;font-weight:900;color:' + titleColor + ';letter-spacing:0.3px">' + verdictTitle + '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px">' +
+              '<span style="font-size:11px;padding:3px 10px;border-radius:12px;background:rgba(255,255,255,0.08);color:' + scoreColor + ';font-weight:800;border:1px solid ' + scoreColor + '">Score: ' + (d.qualityScore || 0) + '/100 (' + (d.qualityGrade || 'B') + ')</span>' +
+              '<span style="font-size:10px;padding:3px 8px;border-radius:6px;background:rgba(34,211,238,0.12);color:var(--cyan);font-weight:700">' + escHtml(d.mxProvider || 'Corporate Mail') + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div style="font-size:13px;color:var(--text);margin-top:6px;line-height:1.4">' + d.verdictText + '</div>' +
+          '<div style="display:flex;gap:14px;margin-top:12px;font-size:11px;color:var(--text-dim);flex-wrap:wrap">' +
+            '<span><strong>Recipient:</strong> <code style="color:var(--cyan)">' + escHtml(d.query) + '</code></span>' +
+            '<span><strong>Domain:</strong> ' + (d.domain ? '@' + escHtml(d.domain) : '—') + '</span>' +
+            '<span><strong>Total Sends:</strong> ' + d.records.length + '</span>' +
+            '<span><strong>Deliverability:</strong> ' + (d.canSendSafely ? '🟢 Safe to Send' : '🔴 Protected') + '</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+  }
+
+  // Details Grid
+  if (detailsBox) {
+    detailsBox.style.display = 'block';
+    var sentBody = document.getElementById('ms-single-sent-body');
+    var sentCountEl = document.getElementById('ms-single-sent-count');
+    if (sentCountEl) sentCountEl.textContent = d.records.length ? d.records.length + ' record(s)' : 'None';
+
+    if (sentBody) {
+      if (d.records.length === 0 && d.jobMatches.length === 0) {
+        sentBody.innerHTML =
+          '<div style="padding:14px;border-radius:10px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.2);color:var(--text);font-size:12px">' +
+            '<div style="font-weight:700;color:var(--green);margin-bottom:4px">✨ 100% Clean Dispatch History</div>' +
+            '<div>Zero previous outreach found in sent_log.txt or application tracker. Fresh lead ready for outreach!</div>' +
+          '</div>';
+      } else {
+        var htmlSent = '<div style="display:flex;flex-direction:column;gap:10px">';
+        d.records.forEach(function(r) {
+          var cooldownRatio = r.daysAgo != null ? Math.min(100, Math.round((r.daysAgo / 14) * 100)) : 100;
+          var cooldownColor = (cooldownRatio >= 100) ? 'var(--green)' : 'var(--yellow)';
+          var cooldownText = (cooldownRatio >= 100)
+            ? 'Safe to send polite follow-up (14+ days elapsed)'
+            : (14 - r.daysAgo) + ' days remaining in recommended cooldown';
+
+          htmlSent += '<div style="padding:10px 12px;background:rgba(0,0,0,0.3);border-radius:10px;border:1px solid rgba(255,255,255,0.06)">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">' +
+              '<div><span style="color:var(--accent);font-family:var(--mono);font-weight:700">' + escHtml(r.date) + '</span> ' +
+              '<span style="color:var(--text-dim);font-size:11px">at ' + escHtml(r.hour) + '</span></div>' +
+              '<span style="font-size:10px;padding:2px 8px;border-radius:4px;background:rgba(248,113,113,0.18);color:var(--red);font-weight:800">SENT' + (r.daysAgo!=null ? ' (' + r.daysAgo + 'd ago)' : '') + '</span>' +
+            '</div>' +
+            '<div style="font-size:11px;color:var(--text-dim);margin-bottom:4px">Cooldown Progress: ' + cooldownText + '</div>' +
+            '<div style="width:100%;height:4px;background:rgba(255,255,255,0.08);border-radius:2px;overflow:hidden">' +
+              '<div style="width:' + cooldownRatio + '%;height:100%;background:' + cooldownColor + ';border-radius:2px"></div>' +
+            '</div>' +
+          '</div>';
+        });
+
+        d.jobMatches.forEach(function(j) {
+          htmlSent += '<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(99,102,241,0.09);border-radius:10px;border:1px solid rgba(99,102,241,0.22)">' +
+            '<div><strong>' + escHtml(j.company) + '</strong> &bull; ' + escHtml(j.role) + '</div>' +
+            '<div style="display:flex;gap:6px">' +
+              (j.opened ? '<span style="font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(52,211,153,0.15);color:var(--green)">👁️ Opened</span>' : '<span style="font-size:10px;color:var(--text-dim)">Unopened</span>') +
+              (j.resumeClicked ? '<span style="font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(129,140,248,0.15);color:var(--accent)">📄 Resume Clicked</span>' : '') +
+            '</div>' +
+          '</div>';
+        });
+
+        htmlSent += '</div>';
+        sentBody.innerHTML = htmlSent;
+      }
+    }
+
+    // Colleague Body
+    var colBody = document.getElementById('ms-single-colleague-body');
+    var colCountEl = document.getElementById('ms-single-colleague-count');
+    if (colCountEl) colCountEl.textContent = d.domainColleaguesCount ? d.domainColleaguesCount + ' contacted' : '0 contacts';
+
+    if (colBody) {
+      if (!d.domainColleagues || d.domainColleagues.length === 0) {
+        colBody.innerHTML = '<div style="padding:12px;border-radius:10px;background:rgba(255,255,255,0.03);color:var(--text-dim)">&#x2705; Zero company colleague collisions. No other contacts at @' + escHtml(d.domain || 'domain') + ' were emailed recently.</div>';
+      } else {
+        var htmlCol = '<div style="display:flex;flex-direction:column;gap:6px">';
+        d.domainColleagues.forEach(function(c) {
+          htmlCol += '<div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:rgba(0,0,0,0.25);border-radius:8px;border:1px solid rgba(255,255,255,0.05)">' +
+            '<div style="font-family:var(--mono);color:var(--text)">' + escHtml(c.email) + '</div>' +
+            '<div style="font-size:11px;color:var(--text-dim)">' + escHtml(c.date) + '</div>' +
+          '</div>';
+        });
+        if (d.domainColleaguesCount > d.domainColleagues.length) {
+          htmlCol += '<div style="font-size:11px;color:var(--yellow);text-align:right">+' + (d.domainColleaguesCount - d.domainColleagues.length) + ' more colleagues at @' + escHtml(d.domain) + '</div>';
+        }
+        htmlCol += '</div>';
+        colBody.innerHTML = htmlCol;
+      }
+    }
+  }
+
+  // Quick Store Form Pre-fill
+  if (storeCard) {
+    storeCard.style.display = 'block';
+    var emailParts = d.query.split('@');
+    var localName = emailParts[0].replace(/[._-]/g, ' ').replace(/\\b\\w/g, function(l){ return l.toUpperCase(); });
+    var domainName = emailParts[1] ? emailParts[1].split('.')[0].replace(/\\b\\w/g, function(l){ return l.toUpperCase(); }) : '';
+
+    var inName = document.getElementById('ms-store-name');
+    var inComp = document.getElementById('ms-store-company');
+    var inRole = document.getElementById('ms-store-role');
+    var inNotes = document.getElementById('ms-store-notes');
+
+    if (inName && !inName.value) inName.value = localName;
+    if (inComp && !inComp.value) inComp.value = domainName;
+    if (inNotes) inNotes.value = 'Inspected via Mail Store — Verdict: ' + d.verdict;
+  }
+}
+
+function mailStoreOpenPitchStudioUI() {
+  if (!_msCurrentLeadData) return;
+  var d = _msCurrentLeadData;
+  var modal = document.getElementById('ms-pitch-modal');
+  if (!modal) return;
+
+  var compLabel = document.getElementById('ms-pitch-company-label');
+  var inSub = document.getElementById('ms-pitch-subject');
+  var inBody = document.getElementById('ms-pitch-body');
+
+  var companyName = (d.domain ? d.domain.split('.')[0].toUpperCase() : 'Company');
+  if (compLabel) compLabel.textContent = companyName;
+
+  if (d.suggestedPitch) {
+    if (inSub) inSub.value = d.suggestedPitch.subject;
+    if (inBody) inBody.value = d.suggestedPitch.body;
+  }
+
+  modal.classList.remove('hidden');
+}
+
+function mailStoreCopyCurrentPitch() {
+  var inSub = document.getElementById('ms-pitch-subject');
+  var inBody = document.getElementById('ms-pitch-body');
+  var text = "Subject: " + (inSub ? inSub.value : "") + "\\n\\n" + (inBody ? inBody.value : "");
+  navigator.clipboard.writeText(text).then(function() {
+    if (typeof showToast === 'function') showToast('📋 Pitch copied to clipboard!', 'success');
+  });
+}
+
+function mailStoreQueuePitchLead() {
+  if (!_msCurrentLeadData) return;
+  mailStoreSaveSingle('both');
+  var modal = document.getElementById('ms-pitch-modal');
+  if (modal) modal.classList.add('hidden');
+}
+
+function mailStoreOpenPitchInComposer() {
+  if (!_msCurrentLeadData) return;
+  var inSub = document.getElementById('ms-pitch-subject');
+  var inBody = document.getElementById('ms-pitch-body');
+
+  var modal = document.getElementById('ms-pitch-modal');
+  if (modal) modal.classList.add('hidden');
+
+  var compModal = document.getElementById('email-composer-modal');
+  if (compModal) {
+    compModal.classList.remove('hidden');
+    var cEmail = document.getElementById('comp-email');
+    var cSub = document.getElementById('comp-subject');
+    var cBody = document.getElementById('comp-body');
+    if (cEmail) cEmail.value = _msCurrentLeadData.query;
+    if (cSub && inSub) cSub.value = inSub.value;
+    if (cBody && inBody) cBody.value = inBody.value;
+  }
+}
+
+async function mailStoreSaveSingle(dest) {
+  var inEmail = document.getElementById('ms-single-input');
+  var inName = document.getElementById('ms-store-name');
+  var inComp = document.getElementById('ms-store-company');
+  var inRole = document.getElementById('ms-store-role');
+  var inNotes = document.getElementById('ms-store-notes');
+  var inStrict = document.getElementById('ms-store-strict');
+
+  var email = (inEmail ? inEmail.value : '').trim();
+  if (!email || !email.includes('@')) {
+    if (typeof showToast === 'function') showToast('Please enter a valid email address first', 'warn');
+    return;
+  }
+
+  var lead = {
+    email: email,
+    name: inName ? inName.value.trim() : '',
+    company: inComp ? inComp.value.trim() : '',
+    role: inRole ? inRole.value.trim() : 'Recruiter',
+    notes: inNotes ? inNotes.value.trim() : ''
+  };
+
+  var strict = inStrict ? inStrict.checked : true;
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+
+  try {
+    var res = await fetch(baseUrl + '/api/mail-store/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        leads: [lead],
+        destination: dest || 'both',
+        strictDedup: strict
+      })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      if (d.storedCount > 0) {
+        if (typeof showToast === 'function') {
+          showToast('✅ Saved lead to Mail Store (' + (dest === 'queue' ? 'Queue' : (dest === 'both' ? 'DB + Queue' : 'Recruiter DB')) + ')', 'success');
+        }
+      } else {
+        if (typeof showToast === 'function') {
+          showToast('🛡️ Duplicate Shield: Email already exists in sent history. Skipped!', 'warn');
+        }
+      }
+      loadMailStoreUI();
+    } else {
+      if (typeof showToast === 'function') showToast('Error: ' + (d.error || 'Failed to save'), 'error');
+    }
+  } catch(e) {
+    console.error('Mail store save error:', e);
+    if (typeof showToast === 'function') showToast('Error saving lead: ' + e.message, 'error');
+  }
+}
+
+function mailStoreFillSampleBatch() {
+  var sample = "spruha.bhagde@zensar.com, Senior Tech Recruiter\\n" +
+    "najain@deqode.com, Hiring Manager\\n" +
+    "recruiter.talent@google.com, Google Cloud Staffing\\n" +
+    "sarah.connor@freshai2026.io, Lead Recruiter\\n" +
+    "alex.v@nexustech.org, HR Partner\\n" +
+    "bhargav@volgotechnologies.com\\n" +
+    "careers@innovatefuture.dev";
+  var el = document.getElementById('ms-batch-text');
+  if (el) el.value = sample;
+}
+
+function mailStoreHandleDrop(event) {
+  event.preventDefault();
+  var dropZone = document.getElementById('ms-drop-zone');
+  if (dropZone) {
+    dropZone.style.borderColor = 'rgba(99,102,241,0.35)';
+    dropZone.style.background = 'rgba(0,0,0,0.2)';
+  }
+  var files = event.dataTransfer ? event.dataTransfer.files : null;
+  if (files && files.length > 0) {
+    mailStoreProcessFile(files[0]);
+  }
+}
+
+function mailStoreHandleFileSelect(event) {
+  var files = event.target ? event.target.files : null;
+  if (files && files.length > 0) {
+    mailStoreProcessFile(files[0]);
+  }
+}
+
+function mailStoreProcessFile(file) {
+  if (!file) return;
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    var text = e.target.result;
+    var ta = document.getElementById('ms-batch-text');
+    if (ta) ta.value = text;
+    if (typeof showToast === 'function') showToast('📁 Loaded file (' + file.name + '). Running deep audit...', 'info');
+    mailStoreRunBatchAudit();
+  };
+  reader.readAsText(file);
+}
+
+async function mailStoreRunBatchAudit() {
+  var ta = document.getElementById('ms-batch-text');
+  var text = (ta ? ta.value : '').trim();
+  if (!text) {
+    if (typeof showToast === 'function') showToast('Please paste or drop email leads first', 'warn');
+    return;
+  }
+
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  if (typeof showToast === 'function') showToast('⚡ Running parallel in-memory audit on email batch...', 'info');
+
+  try {
+    var res = await fetch(baseUrl + '/api/email-analysis/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text })
+    });
+    var d = await res.json();
+    if (!d.ok) return;
+
+    _msBatchResults = d;
+    _msBatchFilter = 'all';
+
+    var summaryBox = document.getElementById('ms-batch-summary');
+    if (summaryBox) summaryBox.style.display = 'block';
+
+    mailStoreRenderBatchChips();
+    mailStoreRenderBatchTable();
+
+    if (typeof showToast === 'function') {
+      showToast('🎉 Batch audit complete! Found: ' + d.total + ' (Fresh: ' + d.freshCount + ', Already Sent: ' + d.alreadySentCount + ')', 'success');
+    }
+  } catch(e) {
+    console.error('Batch audit error:', e);
+    if (typeof showToast === 'function') showToast('Batch audit error: ' + e.message, 'error');
+  }
+}
+
+function mailStoreRenderBatchChips() {
+  if (!_msBatchResults) return;
+  var d = _msBatchResults;
+  var container = document.getElementById('ms-batch-chips');
+  if (!container) return;
+
+  var chips = [
+    { id: 'all', label: 'All (' + d.total + ')', color: 'var(--text)' },
+    { id: 'fresh', label: '🟢 Fresh & Safe (' + d.freshCount + ')', color: 'var(--green)' },
+    { id: 'already_sent', label: '🔴 Already Sent (' + d.alreadySentCount + ')', color: 'var(--red)' },
+    { id: 'colleague', label: '🟡 Colleague Active (' + d.colleagueCount + ')', color: 'var(--yellow)' },
+    { id: 'blocked', label: '⛔ Blocked (' + d.blockedCount + ')', color: 'var(--red)' }
+  ];
+
+  var html = '';
+  chips.forEach(function(c) {
+    var active = (_msBatchFilter === c.id);
+    var style = 'padding:6px 12px;font-size:11px;border-radius:12px;cursor:pointer;font-weight:700;' +
+      (active ? 'background:rgba(255,255,255,0.15);border:1px solid ' + c.color + ';color:' + c.color : 'background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.06);color:var(--text-dim)');
+    html += '<span style="' + style + '" data-filter="' + c.id + '" onclick="mailStoreFilterBatch(this.getAttribute(&quot;data-filter&quot;))">' + c.label + '</span>';
+  });
+  container.innerHTML = html;
+}
+
+function mailStoreFilterBatch(filter) {
+  _msBatchFilter = filter;
+  mailStoreRenderBatchChips();
+  mailStoreRenderBatchTable();
+}
+
+function mailStoreRenderBatchTable() {
+  if (!_msBatchResults || !_msBatchResults.results) return;
+  var tb = document.getElementById('ms-batch-table-body');
+  if (!tb) return;
+
+  var items = _msBatchResults.results.filter(function(r) {
+    if (_msBatchFilter === 'all') return true;
+    if (_msBatchFilter === 'fresh') return r.status === 'FRESH';
+    if (_msBatchFilter === 'already_sent') return r.status === 'ALREADY_SENT';
+    if (_msBatchFilter === 'colleague') return r.status === 'COLLEAGUE_CONTACTED';
+    if (_msBatchFilter === 'blocked') return r.status === 'BLOCKED';
+    return true;
+  });
+
+  if (items.length === 0) {
+    tb.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:20px;color:var(--text-dim)">No leads match the selected filter.</td></tr>';
+    return;
+  }
+
+  var html = '';
+  items.forEach(function(item) {
+    var badgeBg = 'rgba(255,255,255,0.1)';
+    var badgeColor = 'var(--text)';
+    var badgeText = item.statusText;
+
+    if (item.status === 'FRESH') {
+      badgeBg = 'rgba(52,211,153,0.15)';
+      badgeColor = 'var(--green)';
+      badgeText = '✅ 100% FRESH';
+    } else if (item.status === 'ALREADY_SENT') {
+      badgeBg = 'rgba(248,113,113,0.15)';
+      badgeColor = 'var(--red)';
+      badgeText = '🚫 ALREADY SENT';
+    } else if (item.status === 'COLLEAGUE_CONTACTED') {
+      badgeBg = 'rgba(251,191,36,0.15)';
+      badgeColor = 'var(--yellow)';
+      badgeText = '⚠️ COLLEAGUE SENT';
+    } else if (item.status === 'BLOCKED') {
+      badgeBg = 'rgba(248,113,113,0.2)';
+      badgeColor = 'var(--red)';
+      badgeText = '⛔ BLOCKED';
+    } else if (item.status === 'QUEUED') {
+      badgeBg = 'rgba(96,165,250,0.15)';
+      badgeColor = 'var(--blue)';
+      badgeText = '📬 IN QUEUE';
+    }
+
+    var scoreColor = (item.qualityScore >= 80) ? 'var(--green)' : ((item.qualityScore >= 60) ? 'var(--yellow)' : 'var(--text-dim)');
+
+    html += '<tr>' +
+      '<td><span style="font-family:var(--mono);font-weight:700">' + escHtml(item.email) + '</span></td>' +
+      '<td>' + escHtml(item.company || '@' + item.domain) + '</td>' +
+      '<td><span style="font-size:10px;padding:2px 6px;border-radius:4px;border:1px solid ' + scoreColor + ';color:' + scoreColor + ';font-weight:800">' + (item.qualityScore || 50) + '%</span></td>' +
+      '<td><span style="font-size:10px;padding:3px 8px;border-radius:6px;background:' + badgeBg + ';color:' + badgeColor + ';font-weight:800">' + badgeText + '</span></td>' +
+      '<td><span style="color:var(--text-dim)">' + escHtml(item.lastDate || '—') + '</span></td>' +
+      '<td><button class="btn btn-ghost" style="padding:2px 8px;font-size:11px" onclick="mailStoreInspectQuick(&quot;' + escAttr(item.email) + '&quot;)">Deep Audit</button></td>' +
+    '</tr>';
+  });
+  tb.innerHTML = html;
+}
+
+async function mailStoreSaveBatchFresh() {
+  if (!_msBatchResults || !_msBatchResults.results) return;
+  var freshList = _msBatchResults.results.filter(function(r) { return r.status === 'FRESH'; });
+  if (freshList.length === 0) {
+    if (typeof showToast === 'function') showToast('No fresh leads found in this batch (all are already sent or blocked)', 'warn');
+    return;
+  }
+
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  try {
+    var res = await fetch(baseUrl + '/api/mail-store/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        emails: freshList.map(function(r){ return r.email; }),
+        destination: 'both',
+        strictDedup: true
+      })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      if (typeof showToast === 'function') {
+        showToast('🎉 Success: Stored & Queued ' + d.storedCount + ' fresh leads! Filtered ' + d.skippedCount + ' duplicates.', 'success');
+      }
+      loadMailStoreUI();
+    }
+  } catch(e) {
+    console.error('Batch save error:', e);
+  }
+}
+
+function mailStoreCopyFresh() {
+  if (!_msBatchResults || !_msBatchResults.results) return;
+  var fresh = _msBatchResults.results.filter(function(r) { return r.status === 'FRESH'; }).map(function(r) { return r.email; });
+  if (fresh.length === 0) {
+    if (typeof showToast === 'function') showToast('No fresh leads to copy', 'warn');
+    return;
+  }
+  navigator.clipboard.writeText(fresh.join('\\n')).then(function() {
+    if (typeof showToast === 'function') showToast('📋 Copied ' + fresh.length + ' fresh emails to clipboard', 'success');
+  });
+}
+
+function mailStoreExportBatchCSV() {
+  if (!_msBatchResults || !_msBatchResults.results) return;
+  var rows = [['Email', 'Company', 'Status', 'QualityScore', 'LastContactDate', 'CanSendSafely']];
+  _msBatchResults.results.forEach(function(r) {
+    rows.push([r.email, r.company || r.domain, r.status, r.qualityScore || 50, r.lastDate, r.canSend ? 'YES' : 'NO']);
+  });
+  var csv = rows.map(function(row) {
+    return row.map(function(cell) { return '"' + String(cell).replace(/"/g, '""') + '"'; }).join(',');
+  }).join('\\n');
+
+  var blob = new Blob([csv], { type: 'text/csv' });
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = 'email_audit_report_' + new Date().toISOString().split('T')[0] + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+function mailStoreDebounceHistory(val) {
+  if (_msHistoryTimer) clearTimeout(_msHistoryTimer);
+  _msHistoryTimer = setTimeout(function() {
+    mailStoreLoadHistory(1);
+  }, 220);
+}
+
+async function mailStoreLoadHistory(page) {
+  _msHistoryPage = page || 1;
+  var q = (document.getElementById('ms-history-search') ? document.getElementById('ms-history-search').value : '').trim();
+  var tb = document.getElementById('ms-history-table-body');
+  if (tb) tb.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:18px;color:var(--text-dim)">Loading sent history...</td></tr>';
+
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  try {
+    var res = await fetch(baseUrl + '/api/email-history?page=' + _msHistoryPage + '&limit=50&search=' + encodeURIComponent(q));
+    var d = await res.json();
+    if (!d.ok) return;
+
+    if (tb) {
+      if (!d.data || d.data.length === 0) {
+        tb.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-dim)">No sent history records found.</td></tr>';
+      } else {
+        var html = '';
+        d.data.forEach(function(r) {
+          var openBadge = r.opened
+            ? '<span style="font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(52,211,153,0.15);color:var(--green)">👁️ Opened</span>'
+            : '<span style="font-size:10px;color:var(--text-dim)">Unopened</span>';
+          if (r.resumeClicked) {
+            openBadge += ' <span style="font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(129,140,248,0.15);color:var(--accent)">📄 Clicked</span>';
+          }
+
+          html += '<tr>' +
+            '<td><span style="font-family:var(--mono);font-weight:700">' + escHtml(r.email) + '</span></td>' +
+            '<td>' + escHtml(r.company || '—') + '</td>' +
+            '<td><span style="color:var(--accent);font-weight:700">' + escHtml(r.date) + '</span></td>' +
+            '<td><span style="color:var(--text-dim)">' + escHtml(r.hour) + '</span></td>' +
+            '<td>' + openBadge + '</td>' +
+            '<td><button class="btn btn-ghost" style="padding:2px 8px;font-size:11px" onclick="mailStoreInspectQuick(&quot;' + escAttr(r.email) + '&quot;)">&#x1F50D; Inspect</button></td>' +
+          '</tr>';
+        });
+        tb.innerHTML = html;
+      }
+    }
+
+    var info = document.getElementById('ms-history-pagination-info');
+    if (info) {
+      var totalPages = Math.ceil(d.total / d.limit) || 1;
+      info.textContent = 'Showing page ' + d.page + ' of ' + totalPages + ' (' + d.total.toLocaleString() + ' sent records)';
+    }
+
+    var btnWrap = document.getElementById('ms-history-pagination-btns');
+    if (btnWrap) {
+      var totalPages = Math.ceil(d.total / d.limit) || 1;
+      var bHtml = '';
+      if (_msHistoryPage > 1) {
+        bHtml += '<button class="btn btn-ghost" style="padding:3px 8px;font-size:11px" onclick="mailStoreLoadHistory(' + (_msHistoryPage - 1) + ')">&laquo; Prev</button>';
+      }
+      bHtml += '<span style="padding:3px 8px;font-size:11px;color:var(--cyan);font-weight:700">' + _msHistoryPage + '</span>';
+      if (_msHistoryPage < totalPages) {
+        bHtml += '<button class="btn btn-ghost" style="padding:3px 8px;font-size:11px" onclick="mailStoreLoadHistory(' + (_msHistoryPage + 1) + ')">Next &raquo;</button>';
+      }
+      btnWrap.innerHTML = bHtml;
+    }
+
+  } catch(e) {
+    console.error('History load error:', e);
+  }
+}
+
+
+// ══════════════════════════════════════════════════════════════════
+// ⚡ ULTRA ADVANCE: SMART LEAD EXTRACTOR & DEDUPLICATION ENGINE
+// ══════════════════════════════════════════════════════════════════
+var _msExtractorTimer = null;
+var _msExtractorData = null;
+
+function mailStoreDebounceExtractor() {
+  if (_msExtractorTimer) clearTimeout(_msExtractorTimer);
+  _msExtractorTimer = setTimeout(function() {
+    mailStoreRunExtractor();
+  }, 300);
+}
+
+function mailStoreLoadExtractorSample() {
+  var sample = [
+    "Hey network, hiring senior engineers for our infrastructure team! Reach out to alex.miller@datadog.com (Engineering Director).",
+    "Also looking for fullstack talent for core product: contact priya.patel@stripe.com or sarah.jenkins@apple.com.",
+    "For ML & GenAI platforms, connect with vikram.sharma@google.com or careers@anthropic.com.",
+    "Candidate database note: already reached out to smritiverma@google.com last week."
+  ].join("\\n");
+  var el = document.getElementById('ms-extractor-input');
+  if (el) {
+    el.value = sample;
+    mailStoreRunExtractor();
+  }
+}
+
+async function mailStoreRunExtractor() {
+  var inputEl = document.getElementById('ms-extractor-input');
+  var rawText = inputEl ? inputEl.value.trim() : '';
+  var resultsCard = document.getElementById('ms-extractor-results-card');
+  var loadingEl = document.getElementById('ms-extractor-loading');
+  var tbody = document.getElementById('ms-extractor-table-body');
+
+  if (!rawText) {
+    if (resultsCard) resultsCard.style.display = 'none';
+    _msUpdateExtractorStats(0, 0, 0, 0, 0);
+    return;
+  }
+
+  if (loadingEl) loadingEl.style.display = 'inline';
+
+  // Fast In-Memory RFC Email & Entity Extraction
+  var emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})/g;
+  var matchedEmails = rawText.match(emailRegex) || [];
+  var uniqueEmails = Array.from(new Set(matchedEmails.map(function(e) { return e.toLowerCase().trim(); })));
+
+  if (uniqueEmails.length === 0) {
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (resultsCard) resultsCard.style.display = 'block';
+    if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-dim);padding:18px">No valid email addresses found in the pasted text.</td></tr>';
+    _msUpdateExtractorStats(0, 0, 0, 0, 0);
+    return;
+  }
+
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  try {
+    var res = await fetch(baseUrl + '/api/email-analysis/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ emails: uniqueEmails })
+    });
+    var d = await res.json();
+    if (loadingEl) loadingEl.style.display = 'none';
+
+    if (d.ok && d.results) {
+      _msExtractorData = d.results;
+      if (resultsCard) resultsCard.style.display = 'block';
+      _renderExtractorTable(d.results);
+      _msUpdateExtractorStats(d.total, d.summary.fresh, d.summary.alreadySent, d.summary.queued, d.summary.sameDomain);
+    }
+  } catch(e) {
+    if (loadingEl) loadingEl.style.display = 'none';
+    console.error('Extractor API error:', e);
+  }
+}
+
+function _msUpdateExtractorStats(total, fresh, sent, queued, collision) {
+  var elTot = document.getElementById('ms-ext-stat-total');
+  var elFre = document.getElementById('ms-ext-stat-fresh');
+  var elSnt = document.getElementById('ms-ext-stat-sent');
+  var elQue = document.getElementById('ms-ext-stat-queued');
+  var elCol = document.getElementById('ms-ext-stat-collision');
+  var elHdr = document.getElementById('ms-extractor-count-header');
+
+  if (elTot) elTot.textContent = total;
+  if (elFre) elFre.textContent = fresh;
+  if (elSnt) elSnt.textContent = sent;
+  if (elQue) elQue.textContent = queued;
+  if (elCol) elCol.textContent = collision;
+  if (elHdr) elHdr.textContent = total;
+}
+
+function _renderExtractorTable(items) {
+  var tbody = document.getElementById('ms-extractor-table-body');
+  if (!tbody) return;
+
+  var html = '';
+  items.forEach(function(item) {
+    var badgeBg = 'rgba(255,255,255,0.06)';
+    var badgeColor = 'var(--text-dim)';
+    var badgeText = item.status;
+
+    if (item.status === 'FRESH') {
+      badgeBg = 'rgba(52,211,153,0.15)';
+      badgeColor = 'var(--green)';
+      badgeText = '✅ 100% FRESH';
+    } else if (item.status === 'ALREADY_SENT') {
+      badgeBg = 'rgba(248,113,113,0.15)';
+      badgeColor = 'var(--red)';
+      badgeText = '🚫 SENT ON ' + (item.lastDate || 'PAST');
+    } else if (item.status === 'SAME_DOMAIN_CONTACTED') {
+      badgeBg = 'rgba(251,191,36,0.15)';
+      badgeColor = 'var(--yellow)';
+      badgeText = '⚠️ COLLEAGUE ACTIVE';
+    } else if (item.status === 'QUEUED') {
+      badgeBg = 'rgba(96,165,250,0.15)';
+      badgeColor = 'var(--blue)';
+      badgeText = '📬 IN QUEUE';
+    }
+
+    // Infer contact name from email local part
+    var localPart = item.email.split('@')[0];
+    var inferredName = localPart.replace(/[._+-]+/g, ' ').replace(/\\b\\w/g, function(l){ return l.toUpperCase(); });
+    var inferredCompany = item.company || (item.domain ? item.domain.split('.')[0].toUpperCase() : 'Company');
+
+    var scoreColor = (item.qualityScore >= 80) ? 'var(--green)' : ((item.qualityScore >= 60) ? 'var(--yellow)' : 'var(--text-dim)');
+
+    html += '<tr>' +
+      '<td>' +
+        '<div style="font-weight:700;color:var(--text)">' + escHtml(inferredName) + '</div>' +
+        '<div style="font-family:var(--mono);font-size:11px;color:var(--text-dim)">' + escHtml(item.email) + '</div>' +
+      '</td>' +
+      '<td><span style="font-weight:600">' + escHtml(inferredCompany) + '</span></td>' +
+      '<td><span style="color:var(--cyan);font-size:11px;background:rgba(34,211,238,0.08);padding:2px 6px;border-radius:4px">Technical Hiring</span></td>' +
+      '<td><span style="font-size:10px;padding:3px 8px;border-radius:6px;background:' + badgeBg + ';color:' + badgeColor + ';font-weight:800">' + badgeText + '</span></td>' +
+      '<td><span style="font-size:11px;font-weight:800;color:' + scoreColor + '">' + (item.qualityScore || 50) + '%</span></td>' +
+      '<td>' +
+        '<div style="display:flex;gap:6px">' +
+          '<button class="btn btn-ghost" style="padding:2px 7px;font-size:10px" onclick="mailStoreInspectQuick(&quot;' + escAttr(item.email) + '&quot;)">Audit</button>' +
+          (item.status === 'FRESH' ? '<button class="btn btn-g" style="padding:2px 7px;font-size:10px" onclick="mailStoreQuickQueueLead(&quot;' + escAttr(item.email) + '&quot;)">+ Queue</button>' : '') +
+        '</div>' +
+      '</td>' +
+    '</tr>';
+  });
+  tbody.innerHTML = html;
+}
+
+async function mailStoreQuickQueueLead(email) {
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  try {
+    var res = await fetch(baseUrl + '/api/mail-store/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email, destination: 'queue', strictDedup: true })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      if (typeof showToast === 'function') showToast('⚡ Successfully queued: ' + email, 'success');
+      mailStoreRunExtractor();
+    }
+  } catch(e) {
+    console.error('Queue lead error:', e);
+  }
+}
+
+async function mailStorePushExtractorToQueue() {
+  if (!_msExtractorData) return;
+  var fresh = _msExtractorData.filter(function(r) { return r.status === 'FRESH'; }).map(function(r) { return r.email; });
+  if (fresh.length === 0) {
+    if (typeof showToast === 'function') showToast('No fresh leads to push to queue', 'warn');
+    return;
+  }
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  try {
+    var res = await fetch(baseUrl + '/api/mail-store/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ emails: fresh, destination: 'queue', strictDedup: true })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      if (typeof showToast === 'function') showToast('🚀 Successfully queued ' + d.storedCount + ' verified fresh leads!', 'success');
+      mailStoreRunExtractor();
+    }
+  } catch(e) {
+    console.error('Push to queue error:', e);
+  }
+}
+
+async function mailStoreSaveExtractorRecruiters() {
+  if (!_msExtractorData) return;
+  var fresh = _msExtractorData.filter(function(r) { return r.status === 'FRESH' || r.status === 'SAME_DOMAIN_CONTACTED'; }).map(function(r) { return r.email; });
+  if (fresh.length === 0) {
+    if (typeof showToast === 'function') showToast('No contacts to save', 'warn');
+    return;
+  }
+  var baseUrl = typeof API_BASE !== 'undefined' ? API_BASE : '';
+  try {
+    var res = await fetch(baseUrl + '/api/mail-store/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ emails: fresh, destination: 'recruiters', strictDedup: true })
+    });
+    var d = await res.json();
+    if (d.ok) {
+      if (typeof showToast === 'function') showToast('💾 Saved ' + d.storedCount + ' contacts to Recruiter CRM!', 'success');
+    }
+  } catch(e) {
+    console.error('Save recruiters error:', e);
+  }
+}
+
+function mailStoreCopyExtractorFresh() {
+  if (!_msExtractorData) return;
+  var fresh = _msExtractorData.filter(function(r) { return r.status === 'FRESH'; }).map(function(r) { return r.email; });
+  if (fresh.length === 0) {
+    if (typeof showToast === 'function') showToast('No fresh leads to copy', 'warn');
+    return;
+  }
+  navigator.clipboard.writeText(fresh.join('\\n')).then(function() {
+    if (typeof showToast === 'function') showToast('📋 Copied ' + fresh.length + ' fresh emails to clipboard', 'success');
+  });
+}
+
+function mailStoreExportExtractorCSV() {
+  if (!_msExtractorData) return;
+  var rows = [['Name', 'Email', 'Company', 'Status', 'QualityScore', 'CanSendSafely']];
+  _msExtractorData.forEach(function(r) {
+    var localPart = r.email.split('@')[0];
+    var inferredName = localPart.replace(/[._+-]+/g, ' ').replace(/\\b\\w/g, function(l){ return l.toUpperCase(); });
+    rows.push([inferredName, r.email, r.company || r.domain, r.status, r.qualityScore || 50, r.canSend ? 'YES' : 'NO']);
+  });
+  var csv = rows.map(function(row) {
+    return row.map(function(cell) { return '"' + String(cell).replace(/"/g, '""') + '"'; }).join(',');
+  }).join('\\n');
+
+  var blob = new Blob([csv], { type: 'text/csv' });
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = 'extracted_leads_' + new Date().toISOString().split('T')[0] + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+// ══════════════════════════════════════════════════════════════════
+// 👔 AI COLD PITCH STUDIO: SENIORITY PERSONA SWITCHER
+// ══════════════════════════════════════════════════════════════════
+var _msCurrentPersona = 'vp';
+
+function mailStoreSwitchPitchPersona(persona) {
+  _msCurrentPersona = persona;
+  var btns = {
+    vp: document.getElementById('ms-persona-vp'),
+    lead: document.getElementById('ms-persona-lead'),
+    recruiter: document.getElementById('ms-persona-recruiter'),
+    founder: document.getElementById('ms-persona-founder')
+  };
+  Object.keys(btns).forEach(function(k) {
+    if (btns[k]) btns[k].className = (k === persona) ? 'btn btn-b' : 'btn btn-ghost';
+  });
+
+  if (!_msCurrentLeadData) return;
+  var d = _msCurrentLeadData;
+  var comp = (d.domain ? d.domain.split('.')[0].toUpperCase() : 'your team');
+  var inSub = document.getElementById('ms-pitch-subject');
+  var inBody = document.getElementById('ms-pitch-body');
+
+  var pitches = {
+    vp: {
+      subject: "Quick question regarding " + comp + "'s engineering velocity & infrastructure",
+      body: "Hi team,\\n\\nI've been following " + comp + "'s recent growth and wanted to reach out directly. As a full-stack engineer experienced in building distributed systems and high-throughput pipelines, I specialize in reducing operational latency and scaling cloud services.\\n\\nI've attached my resume with quantifiable production metrics. Would you be open to a brief 10-minute sync next week to discuss potential fit?\\n\\nBest regards,\\nMilin Chaware"
+    },
+    lead: {
+      subject: "Full-Stack Engineer interested in " + comp + "'s architecture & backend stack",
+      body: "Hi,\\n\\nI came across " + comp + "'s engineering initiatives and wanted to connect with the technical team. My core focus is on Node.js, TypeScript, microservices, and event-driven architectures where performance and test coverage matter.\\n\\nI've attached my resume highlighting recent projects in asynchronous queuing and resilient API design. Would love to chat about technical challenges your team is solving.\\n\\nBest regards,\\nMilin Chaware"
+    },
+    recruiter: {
+      subject: "Experienced Full-Stack Software Engineer — Application for " + comp,
+      body: "Dear Talent Acquisition Team,\\n\\nI am writing to express my strong interest in software engineering opportunities at " + comp + ". With deep experience in full-stack development, distributed workflows, and scalable web apps, I believe my background aligns well with your hiring needs.\\n\\nMy resume is attached for your review. I look forward to the opportunity to connect regarding relevant openings.\\n\\nWarm regards,\\nMilin Chaware"
+    },
+    founder: {
+      subject: "High-velocity builder for " + comp + " — 0 to 1 engineering",
+      body: "Hi,\\n\\nLove what you're building at " + comp + ". In fast-paced early teams, having an engineer who ships end-to-end features without friction makes all the difference. I build full-stack web platforms, automated background pipelines, and clean architectures.\\n\\nResume attached with live project links. If you need someone to jump in and start shipping from day one, let's talk.\\n\\nBest,\\nMilin Chaware"
+    }
+  };
+
+  var selected = pitches[persona] || pitches.vp;
+  if (inSub) inSub.value = selected.subject;
+  if (inBody) inBody.value = selected.body;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// ⚡ GLOBAL COMMAND PALETTE (CTRL+K SPOTLIGHT NAVIGATION)
+// ══════════════════════════════════════════════════════════════════
+var _cmdPaletteOpen = false;
+var _cmdSelectedIndex = 0;
+var _cmdItems = [
+  { icon: '🔍', title: 'Deep Audit Single Email', desc: 'Inspect deliverability & sent history in Mail Store', action: function() { switchTab('mailstore'); mailStoreSwitchSubTab('single'); document.getElementById('ms-single-email-input').focus(); } },
+  { icon: '⚡', title: 'Smart Lead Extractor & Deduplicator', desc: 'Paste unstructured text & LinkedIn threads to isolate fresh leads', action: function() { switchTab('mailstore'); mailStoreSwitchSubTab('extractor'); } },
+  { icon: '📋', title: 'Batch Email Analyzer', desc: 'Bulk audit pasted email lists against sent logs', action: function() { switchTab('mailstore'); mailStoreSwitchSubTab('batch'); } },
+  { icon: '📜', title: 'Sent History Explorer', desc: 'Browse 1,600+ past corporate dispatches & open rates', action: function() { switchTab('mailstore'); mailStoreSwitchSubTab('history'); } },
+  { icon: '🤖', title: 'Toggle Autopilot Campaign Engine', desc: 'Start or pause intelligent autonomous corporate outreach', action: function() { toggleAutopilot(); } },
+  { icon: '🛡️', title: 'Zero-Duplicate Shield Sync', desc: 'Run real-time collision audit across all log files', action: function() { if (typeof checkCampaignCooldown === 'function') checkCampaignCooldown(); showToast('🛡️ ZeroDuplicateShield: 100% Active & In Sync', 'success'); } },
+  { icon: '🎨', title: 'AI Cold Pitch Studio', desc: 'Generate high-conversion cold outreach tailored by persona', action: function() { mailStoreOpenPitchStudioUI(); } },
+  { icon: '📬', title: 'Check Inbound Replies & Interviews', desc: 'Scan IMAP inbox for recruiter interview invitations', action: function() { checkInboxUI(); } },
+  { icon: '✈️', title: 'Direct Send Single Pitch', desc: 'Compose and dispatch an instant high-priority email', action: function() { var m = document.getElementById('direct-send-modal'); if (m) m.classList.remove('hidden'); } },
+  { icon: '⚙️', title: 'System Settings & SMTP Config', desc: 'Manage credentials, concurrency, and send limits', action: function() { switchTab('settings'); } },
+  { icon: '📊', title: 'View Analytics & Deliverability Dashboard', desc: 'Inspect hourly heatmap, open rates, and domain metrics', action: function() { switchTab('analytics'); } }
+];
+
+function toggleCommandPalette() {
+  var modal = document.getElementById('global-command-palette');
+  if (!modal) return;
+  _cmdPaletteOpen = !_cmdPaletteOpen;
+  if (_cmdPaletteOpen) {
+    modal.classList.remove('hidden');
+    var input = document.getElementById('cmd-palette-input');
+    if (input) {
+      input.value = '';
+      input.focus();
+    }
+    filterCommandPalette('');
+  } else {
+    modal.classList.add('hidden');
+  }
+}
+
+function filterCommandPalette(q) {
+  var list = document.getElementById('cmd-palette-list');
+  if (!list) return;
+
+  var filterText = (q || '').toLowerCase().trim();
+  var filtered = _cmdItems.filter(function(item) {
+    return item.title.toLowerCase().includes(filterText) || item.desc.toLowerCase().includes(filterText);
+  });
+
+  if (filterText && filterText.includes('@')) {
+    // Dynamic lead audit option
+    filtered.unshift({
+      icon: '🔎',
+      title: 'Audit Lead: ' + filterText,
+      desc: 'Run instant collision & deliverability audit for ' + filterText,
+      action: function() {
+        switchTab('mailstore');
+        mailStoreSwitchSubTab('single');
+        mailStoreInspectQuick(filterText);
+      }
+    });
+  }
+
+  _cmdSelectedIndex = 0;
+  if (filtered.length === 0) {
+    list.innerHTML = '<div style="padding:16px;text-align:center;color:var(--text-dim);font-size:12px">No matching commands or actions found.</div>';
+    return;
+  }
+
+  var html = '';
+  filtered.forEach(function(item, idx) {
+    var isSel = (idx === _cmdSelectedIndex);
+    var bg = isSel ? 'rgba(129,140,248,0.18)' : 'transparent';
+    var border = isSel ? 'rgba(129,140,248,0.4)' : 'transparent';
+
+    html += '<div class="cmd-item" style="padding:10px 14px;border-radius:10px;cursor:pointer;display:flex;align-items:center;gap:12px;background:' + bg + ';border:1px solid ' + border + ';margin-bottom:4px;transition:all 0.15s ease" onclick="_executeCmd(' + idx + ')" onmouseenter="_cmdSelectedIndex=' + idx + ';_highlightCmdItems()">' +
+      '<span style="font-size:18px">' + item.icon + '</span>' +
+      '<div style="flex:1">' +
+        '<div style="font-size:13px;font-weight:700;color:var(--text)">' + escHtml(item.title) + '</div>' +
+        '<div style="font-size:11px;color:var(--text-dim)">' + escHtml(item.desc) + '</div>' +
+      '</div>' +
+      '<span style="font-size:11px;color:var(--accent);font-family:var(--mono)">&#x2192;</span>' +
+    '</div>';
+  });
+  list.innerHTML = html;
+  window._currentFilteredCmds = filtered;
+}
+
+function _executeCmd(idx) {
+  if (window._currentFilteredCmds && window._currentFilteredCmds[idx]) {
+    var act = window._currentFilteredCmds[idx].action;
+    toggleCommandPalette();
+    if (typeof act === 'function') act();
+  }
+}
+
+function handleCommandPaletteKey(e) {
+  var cmds = window._currentFilteredCmds || [];
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    _cmdSelectedIndex = (_cmdSelectedIndex + 1) % Math.max(1, cmds.length);
+    _highlightCmdItems();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    _cmdSelectedIndex = (_cmdSelectedIndex - 1 + cmds.length) % Math.max(1, cmds.length);
+    _highlightCmdItems();
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    _executeCmd(_cmdSelectedIndex);
+  } else if (e.key === 'Escape') {
+    toggleCommandPalette();
+  }
+}
+
+function _highlightCmdItems() {
+  var items = document.querySelectorAll('.cmd-item');
+  items.forEach(function(el, idx) {
+    if (idx === _cmdSelectedIndex) {
+      el.style.background = 'rgba(129,140,248,0.18)';
+      el.style.borderColor = 'rgba(129,140,248,0.4)';
+    } else {
+      el.style.background = 'transparent';
+      el.style.borderColor = 'transparent';
+    }
+  });
+}
+
+// Global Keyboard Shortcut: Ctrl+K or Cmd+K
+document.addEventListener('keydown', function(e) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    toggleCommandPalette();
+  }
+});
+
 
 // Global Window Error Boundary
 window.addEventListener('error', function(event) {
@@ -12356,6 +15890,25 @@ window.addEventListener('unhandledrejection', function(event) {
     </div>
   </div>
 
+
+<!-- ════════ GLOBAL COMMAND PALETTE (CTRL+K SPOTLIGHT) ════════ -->
+<div id="global-command-palette" class="modal-overlay hidden" style="backdrop-filter:blur(18px);background:rgba(4,7,18,0.82);z-index:999999" onclick="if(event.target===this) toggleCommandPalette()">
+  <div style="width:100%;max-width:580px;background:var(--card-bg);border:1px solid rgba(129,140,248,0.35);border-radius:18px;box-shadow:0 25px 60px rgba(0,0,0,0.7), 0 0 40px rgba(129,140,248,0.15);overflow:hidden;margin:60px auto 0;animation:modalIn 0.18s cubic-bezier(0.16,1,0.3,1)">
+    <div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:12px;background:rgba(255,255,255,0.02)">
+      <span style="font-size:18px;color:var(--cyan)">&#x1F50D;</span>
+      <input id="cmd-palette-input" type="text" placeholder="Type a command or email to search... (Esc to close)" style="flex:1;background:transparent;border:none;outline:none;font-size:14px;color:var(--text);font-family:var(--font)" oninput="filterCommandPalette(this.value)" onkeydown="handleCommandPaletteKey(event)">
+      <span style="font-size:10px;padding:3px 7px;border-radius:6px;background:rgba(255,255,255,0.06);color:var(--text-dim);font-family:var(--mono)">ESC</span>
+    </div>
+    <div id="cmd-palette-list" style="max-height:360px;overflow-y:auto;padding:8px">
+      <!-- Items generated dynamically -->
+    </div>
+    <div style="padding:8px 16px;background:rgba(0,0,0,0.3);border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-size:10px;color:var(--text-dim)">
+      <span>Navigate: <kbd style="padding:1px 4px;border:1px solid var(--border);border-radius:3px">&#x2191;&#x2193;</kbd> Select: <kbd style="padding:1px 4px;border:1px solid var(--border);border-radius:3px">&#x23CE; Enter</kbd> Close: <kbd style="padding:1px 4px;border:1px solid var(--border);border-radius:3px">Esc</kbd></span>
+      <span style="color:var(--accent);font-weight:700">ResumeAuto TITAN v9.0</span>
+    </div>
+  </div>
+</div>
+
 </body>
 </html>
 `;
@@ -12363,7 +15916,11 @@ window.addEventListener('unhandledrejection', function(event) {
 // ─── START ────────────────────────────────────────────────────
 addLog("🚀  ResumeAuto v8.0 TITAN — Starting...", "info");
 state.running = false;
-state.paused = true;
+// Initialize Zero-Duplicate Protection Shield
+const shieldInit = initDuplicateShield();
+deduplicateSentLog();
+addLog(`🛡️  ZeroDuplicateShield: ACTIVE (${shieldInit.totalProtectedRecipients} protected recipients indexed)`, "success");
+
 // Pre-populate queue from disk so dashboard and state reflect verified corporate leads immediately
 allEmails = loadAllEmailFiles();
 state.total = allEmails.length;

@@ -1,14 +1,14 @@
 {
   "name": "resumeauto",
-  "version": "7.0.0",
-  "description": "Gmail Bulk Email Sender — v7.0 TITAN with Smart Campaign Intelligence, A/B Testing, Multi-Account Deliverability & Glassmorphism Dashboard",
+  "version": "10.0.0",
+  "description": "ResumeAuto v10.0 APEX — High-Deliverability AI Outreach Engine with Spintax, Spam Scorer, Multi-SMTP, Warmup, Bounce Handler, Funnel Analytics & WebSocket Realtime",
   "main": "send_emails.js",
   "scripts": {
     "start": "node send_emails.js",
     "dev": "nodemon send_emails.js",
     "watch": "nodemon send_emails.js",
-    "build": "node --check send_emails.js && node test_safety_engine.js && node test_engine.js && node test_server_e2e.js && node test_ab_and_drip.js",
-    "test": "node test_safety_engine.js && node test_engine.js && node test_server_e2e.js && node test_ab_and_drip.js",
+    "build": "node --check send_emails.js && node test_role_sections.js && node test_sections_api.js && node test_apex_v10.js && node test_apex_api.js && node test_duplicate_shield.js && node test_safety_engine.js && node test_engine.js && node test_server_e2e.js && node test_ab_and_drip.js",
+    "test": "node test_role_sections.js && node test_sections_api.js && node test_apex_v10.js && node test_apex_api.js && node test_duplicate_shield.js && node test_safety_engine.js && node test_engine.js && node test_server_e2e.js && node test_ab_and_drip.js",
     "clean": "node clean_emails.js",
     "clean:gmail": "node clean_emails.js --allow-gmail",
     "setup": "if not exist .env copy .env.example .env && echo Created .env file - please edit with your credentials"
@@ -20,6 +20,7 @@
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "imap": "^0.8.17",
+    "jsdom": "^30.1.2",
     "mailparser": "^3.9.20",
     "nodemailer": "^9.1.1"
   },

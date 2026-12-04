@@ -4,8 +4,39 @@
  */
 
 const http = require("http");
+const fs = require("fs");
 const { spawn } = require("child_process");
 const assert = require("assert");
+
+const E2E_BACKUP_FILES = [
+  "candidate_profile.json",
+  "jobs.json",
+  "recruiters.json",
+  "suppression_list.json",
+  "blocked_domains.json",
+  "interviews.json",
+  "activity_log.json",
+  "settings.json",
+  "sent_log.txt",
+  "emails.txt",
+  "progress.json",
+  "feature_flags.json"
+];
+const _e2eBackups = {};
+for (const f of E2E_BACKUP_FILES) {
+  _e2eBackups[f] = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : null;
+}
+function restoreE2eBackups() {
+  for (const f of E2E_BACKUP_FILES) {
+    try {
+      if (_e2eBackups[f] === null) {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } else {
+        fs.writeFileSync(f, _e2eBackups[f], "utf8");
+      }
+    } catch (_) {}
+  }
+}
 
 const TEST_PORT = 3456;
 
@@ -13,7 +44,7 @@ function request(options, data = null) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        hostname: "localhost",
+        hostname: "127.0.0.1",
         port: TEST_PORT,
         ...options,
       },
@@ -372,9 +403,9 @@ async function run() {
       { path: "/api/safety/check", method: "POST" },
       {
         emails: [
-          "careers@company.com, Company One",
+          "unique_uncontacted_lead_e2e@targetfirm.org, Company One",
           "recruiter@gmail.com, Personal One",
-          "careers@company.com, Company One",
+          "unique_uncontacted_lead_e2e@targetfirm.org, Company One",
           "disposable@mailinator.com",
         ]
       }
@@ -419,9 +450,40 @@ async function run() {
     console.log("  ✅ Blocked domains management and safety telemetry verified");
     passed++;
 
+    // 20. V9 Feature Flags & 11-Stage CRM Contract API
+    console.log("Test 20: V9 Feature Flags & 11-Stage CRM Contract API");
+    const flagsGet = await request({ path: "/api/feature-flags", method: "GET" });
+    assert.strictEqual(flagsGet.status, 200);
+    assert.strictEqual(flagsGet.body.ok, true);
+    assert.strictEqual(typeof flagsGet.body.flags.AI_COPILOT_ENABLED, "boolean");
+    assert.strictEqual(typeof flagsGet.body.flags.WORKFLOW_BUILDER_ENABLED, "boolean");
+
+    const origRag = flagsGet.body.flags.RAG_ENABLED;
+    const flagsPost = await request(
+      { path: "/api/feature-flags", method: "POST" },
+      { RAG_ENABLED: !origRag }
+    );
+    assert.strictEqual(flagsPost.status, 200);
+    assert.strictEqual(flagsPost.body.flags.RAG_ENABLED, !origRag);
+    await request({ path: "/api/feature-flags", method: "POST" }, { RAG_ENABLED: origRag });
+
+    const crmStagesRes = await request({ path: "/api/crm/stages", method: "GET" });
+    assert.strictEqual(crmStagesRes.status, 200);
+    assert.strictEqual(crmStagesRes.body.ok, true);
+    assert.ok(Array.isArray(crmStagesRes.body.crmStages));
+    assert.strictEqual(crmStagesRes.body.crmStages.length, 11);
+    assert.ok(crmStagesRes.body.crmStages.includes("SAVED"));
+    assert.ok(crmStagesRes.body.crmStages.includes("TECHNICAL_INTERVIEW"));
+    assert.ok(crmStagesRes.body.crmStages.includes("WITHDRAWN"));
+    assert.ok(Array.isArray(crmStagesRes.body.allStatuses));
+    assert.ok(crmStagesRes.body.allStatuses.includes("READY_TO_CONTACT"));
+    console.log("  ✅ Feature flags toggle & 11-stage CRM contract verified");
+    passed++;
+
     console.log(`\n🎉 ALL ${passed}/${passed} SERVER INTEGRATION TESTS PASSED!`);
   } finally {
     server.kill();
+    restoreE2eBackups();
   }
 }
 

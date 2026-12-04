@@ -1,0 +1,26 @@
+====== EMAIL SEND REPORT ======
+Date: 12/4/2026, 1:58:15 PM
+Sent: 0
+Failed: 0
+Skipped: 919
+Retried: 0
+==============================
+[1:32:53 PM] 🚀  ResumeAuto v8.0 TITAN — Starting...
+[1:32:53 PM] 🛡️  ZeroDuplicateShield: ACTIVE (4392 protected recipients indexed)
+[1:32:53 PM] 📁  1 file(s): emails_python_developer.txt
+[1:32:53 PM] ✅  2 unique emails ready to send (917 skipped)
+[1:32:53 PM] 🌐  Dashboard online at http://localhost:3000 — Click '▶ Start Campaign' in the browser to begin
+[1:32:53 PM] 📧  Queue ready: 2 leads loaded (all @gmail.com leads excluded)
+[1:32:53 PM] 🌐  Dashboard → http://localhost:3000
+[1:33:16 PM] 📥  Inbox Check: Scanned 0 emails | 0 matched (0 interviews, 0 replies, 0 bounces)
+[1:58:10 PM] 📥  Inbox Check: Scanned 0 emails | 0 matched (0 interviews, 0 replies, 0 bounces)
+[1:58:15 PM] 🤖 [Autopilot] Mode ACTIVATED — autonomous scheduling & in-flight shield online
+[1:58:15 PM] 📁  1 file(s): emails_python_developer.txt
+[1:58:15 PM] ✅  2 unique emails ready to send (917 skipped)
+[1:58:15 PM] 🤖 [Autopilot] Auto-starting campaign for 2 pending corporate leads!
+[1:58:15 PM] 📁  1 file(s): emails_python_developer.txt
+[1:58:15 PM] ✅  2 unique emails ready to send (917 skipped)
+[1:58:15 PM] 📂  Progress: resumed from index 0
+[1:58:15 PM] 🚀  Engine started | Speed: STEALTH | Concurrency: 2 Stream(s) | From #1
+[1:58:15 PM] 🛡️ [Auto-Shield] [2/2] chandra.singh@voyatek.comor — Skipped unreachable domain (no DNS MX records found)
+[1:58:15 PM] 🛡️ [Auto-Shield] [1/2] ritee@sprueinfotech.com — Skipped unreachable domain (no DNS MX records found)

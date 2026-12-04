@@ -1,0 +1,1845 @@
+{
+  "leads": {
+    "testlead@techcorp.com": {
+      "currentStage": "opened",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-13T05:50:53.225Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-13T05:50:53.228Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-13T05:54:20.450Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-13T05:54:20.452Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-13T05:54:51.857Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-13T05:54:51.858Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-13T05:56:04.031Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-13T05:56:04.034Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-21T05:06:07.326Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-21T05:06:07.327Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-21T05:16:50.778Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-21T05:16:50.780Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-21T05:17:12.726Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-21T05:17:12.729Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-21T05:21:36.012Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-21T05:21:36.025Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-11-21T05:49:55.406Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-11-21T05:49:55.409Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T08:20:10.069Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T08:20:10.071Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T08:33:50.025Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T08:33:50.027Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T08:40:47.568Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T08:40:47.570Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T08:54:42.725Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T08:54:42.729Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T08:56:37.235Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T08:56:37.244Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T08:57:20.808Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T08:57:20.810Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:28.156Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:04:28.159Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:05:14.345Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:05:14.348Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:15:45.626Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:15:45.631Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:24:49.379Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:24:49.382Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:27:52.996Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:27:53.000Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:28:45.796Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:28:45.799Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:40:11.350Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:40:11.353Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:41:46.933Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:41:46.938Z",
+          "metadata": {}
+        },
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:50:21.087Z",
+          "metadata": {
+            "company": "TechCorp"
+          }
+        },
+        {
+          "stage": "opened",
+          "timestamp": "2026-12-03T09:50:21.090Z",
+          "metadata": {}
+        }
+      ]
+    },
+    "analyticsat-rajat.sharma@vyzeinc.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:35.310Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "puneet.k@esolglobal.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:36.399Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "hr@databigsolutions.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:39.901Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "hr@analyticscareerconnect.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:40.482Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "tanya.punjabi@dayhawk.in": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:43.977Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "sajal.chauhan@unisoninternational.net": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:44.844Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "nisha.i@dizercorp.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:48.176Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "joseph.chia@ambition.com.my": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:49.763Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "charanjeets@vbeyond.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:52.428Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "iti.mittal@q1tech.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:53.766Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "hrsoftlines3@arjanimpex.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:56.552Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "manjeet@batsflow.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:02:58.242Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "careers@anterntech.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:00.957Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "suraj.kumar@innovasolutions.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:02.314Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "amruta@lakshya.co.in": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:05.002Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "recruitment@polluxa.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:07.305Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "recruitment@idexpress.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:09.094Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "manish.sharma@steneral.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:12.089Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "mahima.singh@tekinspirations.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:13.097Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "prashanth@paramountsoft.net": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:16.332Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "pankajshah@vivid-technologies.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:17.263Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "marwa.abadi@ecosafe.com.sa": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:20.948Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "info@anshataitsolutions.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:21.662Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "subbug@coolsofttech.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:25.723Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "vivek.koli@datamatics.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:26.255Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "nick@silsaiconnects.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:29.997Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "rbisht@sohosqs.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:30.399Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "elisha@aaratechinc.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:34.428Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "recruiter@aaratechinc.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:34.793Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "paul.smith@digitalhie.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:38.985Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "megha.sk@spartechnologyservices.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:39.362Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "kalyang@elberttech.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:43.213Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "pradeep@dizercorp.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:43.743Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "ayaz.shaikh@ftcash.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:47.383Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "jayotsana.chahar@mirzaindia.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:48.041Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "kayalvizhi@sightspectrum.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:51.709Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "hr14@prometheusconsulting.in": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:52.137Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "info@4sightts.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:56.346Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "ankita@logicalparadigm.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:03:56.845Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "anil@vortiqsearchpartners.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:00.671Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "tushar@mobileappsus.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:01.604Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "shubham.rao@gvrinfotek.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:05.169Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "careers@silsaiconnects.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:05.973Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "rishi.dewangan@hrprosolution.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:09.556Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "suresh@m4itsolutions.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:10.985Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "magda.dumitrescu@ids-consulting.ro": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:14.332Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "natasha.bishnoi@dayhawk.in": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:14.918Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "prassana.kumar@itheroesinc.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:18.651Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "rahul.sharma@technocraftsol.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:19.472Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "riya@univedgeconsulting.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:22.780Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "nadim@spearstaffing.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:23.815Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "m.s.khan@brunel.net": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:26.776Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "mpi.talentacquisition@mpimanipal.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:28.146Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    },
+    "khyaatis@mindlance.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:30.895Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer profile on your team"
+          }
+        }
+      ]
+    },
+    "mahesh@yeshnex.com": {
+      "currentStage": "sent",
+      "history": [
+        {
+          "stage": "sent",
+          "timestamp": "2026-12-03T09:04:32.290Z",
+          "metadata": {
+            "company": "Your Company",
+            "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+          }
+        }
+      ]
+    }
+  },
+  "events": [
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-13T05:50:53.225Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-13T05:50:53.228Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-13T05:54:20.450Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-13T05:54:20.452Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-13T05:54:51.857Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-13T05:54:51.858Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-13T05:56:04.031Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-13T05:56:04.034Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-21T05:06:07.326Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-21T05:06:07.327Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-21T05:16:50.778Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-21T05:16:50.780Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-21T05:17:12.726Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-21T05:17:12.729Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-21T05:21:36.012Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-21T05:21:36.025Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-11-21T05:49:55.406Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-11-21T05:49:55.409Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T08:20:10.069Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T08:20:10.071Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T08:33:50.025Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T08:33:50.027Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T08:40:47.568Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T08:40:47.570Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T08:54:42.725Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T08:54:42.729Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T08:56:37.235Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T08:56:37.244Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T08:57:20.808Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T08:57:20.810Z",
+      "metadata": {}
+    },
+    {
+      "email": "analyticsat-rajat.sharma@vyzeinc.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:35.310Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "puneet.k@esolglobal.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:36.399Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "hr@databigsolutions.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:39.901Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "hr@analyticscareerconnect.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:40.482Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "tanya.punjabi@dayhawk.in",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:43.977Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "sajal.chauhan@unisoninternational.net",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:44.844Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "nisha.i@dizercorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:48.176Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "joseph.chia@ambition.com.my",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:49.763Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "charanjeets@vbeyond.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:52.428Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "iti.mittal@q1tech.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:53.766Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "hrsoftlines3@arjanimpex.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:56.552Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "manjeet@batsflow.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:02:58.242Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "careers@anterntech.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:00.957Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "suraj.kumar@innovasolutions.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:02.314Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "amruta@lakshya.co.in",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:05.002Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "recruitment@polluxa.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:07.305Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "recruitment@idexpress.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:09.094Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "manish.sharma@steneral.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:12.089Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "mahima.singh@tekinspirations.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:13.097Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "prashanth@paramountsoft.net",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:16.332Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "pankajshah@vivid-technologies.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:17.263Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "marwa.abadi@ecosafe.com.sa",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:20.948Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "info@anshataitsolutions.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:21.662Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "subbug@coolsofttech.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:25.723Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "vivek.koli@datamatics.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:26.255Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "nick@silsaiconnects.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:29.997Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "rbisht@sohosqs.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:30.399Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "elisha@aaratechinc.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:34.428Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "recruiter@aaratechinc.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:34.793Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "paul.smith@digitalhie.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:38.985Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "megha.sk@spartechnologyservices.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:39.362Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "kalyang@elberttech.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:43.213Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "pradeep@dizercorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:43.743Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "ayaz.shaikh@ftcash.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:47.383Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "jayotsana.chahar@mirzaindia.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:48.041Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "kayalvizhi@sightspectrum.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:51.709Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "hr14@prometheusconsulting.in",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:52.137Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "info@4sightts.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:56.346Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "ankita@logicalparadigm.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:03:56.845Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "anil@vortiqsearchpartners.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:00.671Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "tushar@mobileappsus.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:01.604Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "shubham.rao@gvrinfotek.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:05.169Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "careers@silsaiconnects.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:05.973Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "rishi.dewangan@hrprosolution.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:09.556Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "suresh@m4itsolutions.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:10.985Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "magda.dumitrescu@ids-consulting.ro",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:14.332Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "natasha.bishnoi@dayhawk.in",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:14.918Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "prassana.kumar@itheroesinc.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:18.651Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "rahul.sharma@technocraftsol.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:19.472Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "riya@univedgeconsulting.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:22.780Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "nadim@spearstaffing.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:23.815Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "m.s.khan@brunel.net",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:26.776Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "mpi.talentacquisition@mpimanipal.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:28.146Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:28.156Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:04:28.159Z",
+      "metadata": {}
+    },
+    {
+      "email": "khyaatis@mindlance.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:30.895Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer profile on your team"
+      }
+    },
+    {
+      "email": "mahesh@yeshnex.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:04:32.290Z",
+      "metadata": {
+        "company": "Your Company",
+        "subject": "Python Backend Developer (4+ Yrs Exp) — Immediate Joiner on your team"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:05:14.345Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:05:14.348Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:15:45.626Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:15:45.631Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:24:49.379Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:24:49.382Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:27:52.996Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:27:53.000Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:28:45.796Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:28:45.799Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:40:11.350Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:40:11.353Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:41:46.933Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:41:46.938Z",
+      "metadata": {}
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "sent",
+      "timestamp": "2026-12-03T09:50:21.087Z",
+      "metadata": {
+        "company": "TechCorp"
+      }
+    },
+    {
+      "email": "testlead@techcorp.com",
+      "stage": "opened",
+      "timestamp": "2026-12-03T09:50:21.090Z",
+      "metadata": {}
+    }
+  ]
+}

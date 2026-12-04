@@ -1,0 +1,42 @@
+[
+  {
+    "id": "iv_32786be9",
+    "topic": "django_fastapi",
+    "difficulty": "intermediate",
+    "question": "Compare FastAPI async endpoints with Pydantic validation against Django REST Framework serializers under high concurrency.",
+    "answer_preview": "Python is Usable Language The use for fast API and Django Framework with the help of Rest API And it is a working for Uh serializer And In the orm With the help of Django framework Using middleware and request Response View function And it is a very important for this MVT architecture Model view tem",
+    "score": 53,
+    "strengths": [
+      "Clear attempt"
+    ],
+    "knowledge_gaps": [
+      "ASGI non-blocking I/O",
+      "type-hint validation",
+      "DRF batteries-included ORM/admin"
+    ],
+    "feedback": "Clear response covering 0/3 core technical points (56 words). Expand with concrete production metrics and trade-offs.",
+    "improved_answer_tip": "Structure your answer as: Core Concept -> Real Production Example (latency/scale numbers) -> Trade-offs & Edge Cases.",
+    "used_llm": false,
+    "created_at": "2026-12-04T07:59:32.632828+00:00"
+  },
+  {
+    "id": "iv_939e3f0c",
+    "topic": "django_fastapi",
+    "difficulty": "intermediate",
+    "question": "Compare FastAPI async endpoints with Pydantic validation against Django REST Framework serializers under high concurrency.",
+    "answer_preview": "Are Are you Are you listen Are you listening Are you listening Are you listening Are you listening Are you listening Are you listening py Are you listening pyth Are you listening python Are you listening python program Are you listening python programming Are you listening python programming Are you",
+    "score": 55,
+    "strengths": [
+      "Clear attempt"
+    ],
+    "knowledge_gaps": [
+      "ASGI non-blocking I/O",
+      "type-hint validation",
+      "DRF batteries-included ORM/admin"
+    ],
+    "feedback": "Clear response covering 0/3 core technical points (113 words). Expand with concrete production metrics and trade-offs.",
+    "improved_answer_tip": "Structure your answer as: Core Concept -> Real Production Example (latency/scale numbers) -> Trade-offs & Edge Cases.",
+    "used_llm": false,
+    "created_at": "2026-12-04T07:28:54.848078+00:00"
+  }
+]

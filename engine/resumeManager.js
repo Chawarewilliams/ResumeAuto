@@ -38,11 +38,11 @@ const DEFAULT_RESUME_PROFILES = [
   },
   {
     id: "data_engineer",
-    name: "Data Engineer Resume",
+    name: "Data Analyst & Data Engineer Resume",
     filename: "Milin_Chaware_Data_Resume.pdf",
     fallbackFile: "Milin_Chaware_Resume.pdf",
-    tags: ["data", "etl", "pipeline", "pandas", "numpy", "airflow", "analytics", "sql", "data engineer"],
-    description: "Tailored for High-Volume Data Pipelines & Analytics",
+    tags: ["data", "analyst", "data analyst", "analytics", "sql", "bi", "powerbi", "tableau", "etl", "pipeline", "pandas", "numpy", "airflow", "data engineer"],
+    description: "Tailored for Data Analysis, SQL Analytics & High-Volume Data Pipelines",
     isDefault: false,
   },
 ];

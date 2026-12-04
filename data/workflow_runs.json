@@ -1,0 +1,723 @@
+[
+  {
+    "workflow_run_id": "wf_f2cce73e",
+    "role_track": "python_developer",
+    "resume_filename": "Milin_Chaware_Resume.pdf",
+    "min_match_score": 60,
+    "status": "REJECTED_BY_USER",
+    "node_states": [
+      {
+        "node_id": "JOB_DISCOVERY",
+        "status": "completed",
+        "detail": "Ranked 5 jobs from database",
+        "latency_ms": 32.3,
+        "timestamp": "2026-12-04T08:05:28.733630+00:00"
+      },
+      {
+        "node_id": "JD_ANALYSIS",
+        "status": "completed",
+        "detail": "Analyzed target role python_developer & SumUp requirements",
+        "latency_ms": 618.2,
+        "timestamp": "2026-12-04T08:05:29.351967+00:00"
+      },
+      {
+        "node_id": "RESUME_MATCHING",
+        "status": "completed",
+        "detail": "Match 71% for Senior Backend Engineer (Golang) - Business Account (threshold >= 60%)",
+        "latency_ms": 1249.1,
+        "timestamp": "2026-12-04T08:05:30.601320+00:00"
+      },
+      {
+        "node_id": "RECRUITER_DISCOVERY",
+        "status": "completed",
+        "detail": "Prioritized 5 verified recruiter leads",
+        "latency_ms": 25.9,
+        "timestamp": "2026-12-04T08:05:30.627403+00:00"
+      },
+      {
+        "node_id": "EMAIL_GENERATION",
+        "status": "completed",
+        "detail": "Generated editable draft for SumUp",
+        "latency_ms": 588.1,
+        "timestamp": "2026-12-04T08:05:31.215542+00:00"
+      },
+      {
+        "node_id": "USER_APPROVAL",
+        "status": "rejected",
+        "detail": "Paused cleanly: requires explicit user authorization before staging/sending",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T08:05:31.215609+00:00"
+      },
+      {
+        "node_id": "OUTREACH_CAMPAIGN",
+        "status": "pending",
+        "detail": "Waiting for User Approval",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T08:05:31.215614+00:00"
+      },
+      {
+        "node_id": "FOLLOWUP_TRACKING",
+        "status": "pending",
+        "detail": "Scheduled after outreach dispatch",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T08:05:31.215619+00:00"
+      }
+    ],
+    "artifacts": {
+      "top_jobs": [
+        {
+          "id": "live_047d6b48ee60",
+          "job_title": "Senior Backend Engineer (Golang) - Business Account",
+          "company": "SumUp",
+          "location": "Berlin, Germany",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 88,
+          "rank_score": 153,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "In the Global Manage My Money Tribe, we are building the infrastructure and core services needed to provide our merchants with a business account that empowers them to be successfu",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/sumup/senior-backend-engineer-golang-business-account-berlin-164496",
+          "skills": [
+            "aws",
+            "microservices",
+            "postgresql"
+          ]
+        },
+        {
+          "id": "live_9fbbcee25457",
+          "job_title": "Tech Lead Full-Stack Rails Engineer",
+          "company": "Mitre Media",
+          "location": "USA, Canada, USA timezones",
+          "experience_required": "2-5 years",
+          "salary": "$170k - $200k",
+          "match_score": 74,
+          "rank_score": 139,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "About Mitre Media Mitre Media is redefining FinTech with AI-driven tools that empower millions of investors. Our portfolio, including Dividend.com and MutualFunds.com, leverages LL",
+          "application_status": "MATCHED",
+          "job_url": "https://remotive.com/remote-jobs/software-development/tech-lead-full-stack-rails-engineer-2069746",
+          "skills": [
+            "CSS",
+            "api",
+            "docker",
+            "elasticsearch",
+            "fullstack",
+            "html",
+            "javascript",
+            "kubernetes"
+          ]
+        },
+        {
+          "id": "live_f301068ad373",
+          "job_title": "Senior Data Analyst - Operations (m/f/x)",
+          "company": "FINN",
+          "location": "Germany",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 85,
+          "rank_score": 135,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "Your Role As Data Analyst in Operations at FINN, you will be at the heart of driving our business operations through data-driven insights. By leveraging advanced analytics tools an",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/finn/senior-data-analyst-operations-germany-346315",
+          "skills": [
+            "Tech",
+            "python",
+            "sql"
+          ]
+        },
+        {
+          "id": "live_2d79ac559f6d",
+          "job_title": "Data Engineer (Senior /Staff level)",
+          "company": "Joko",
+          "location": "Remote",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 88,
+          "rank_score": 133,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "At Joko, our mission is to help consumers save time and money when shopping online or in-store. Founded in Paris, Joko is a tech company and certified B Corp with over 130 talents ",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/joko/remote-data-engineer-senior-staff-level-226028",
+          "skills": [
+            "Data & Operations",
+            "aws"
+          ]
+        },
+        {
+          "id": "live_c3124ea3d131",
+          "job_title": "Senior Backend & Platform Engineer (all genders)",
+          "company": "Lio",
+          "location": "Munich Office",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 71,
+          "rank_score": 131,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "Build the technical foundation behind enterprise AI. At Lio, we're building the AI workforce for procurement. As a Senior Backend & Platform Engineer, you'll work directly with our",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/lio/senior-backend-platform-engineer-all-genders-munich-488643",
+          "skills": [
+            "Engineering",
+            "python"
+          ]
+        }
+      ],
+      "resume_score": 78,
+      "match_result": {
+        "job_title": "Senior Backend Engineer (Golang) - Business Account",
+        "company": "SumUp",
+        "overall_match_score": 71,
+        "missing_skills": [
+          "kubernetes"
+        ]
+      },
+      "top_recruiters": [
+        {
+          "id": "rec_1791352247638_kpwf",
+          "name": "Test Lead",
+          "email": "lead_1791352247635@uncontactedcorp.io",
+          "company": "Uncontacted Corp",
+          "domain": "uncontactedcorp.io",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 0,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 78
+        },
+        {
+          "id": "rec_1791352329563_41o1",
+          "name": "Test Lead",
+          "email": "lead_1791352329558@uncontactedcorp.io",
+          "company": "Uncontacted Corp",
+          "domain": "uncontactedcorp.io",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 0,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 78
+        },
+        {
+          "id": "rec_1790567140219_ejyf",
+          "name": "Hiring Manager",
+          "email": "careers@kailasacapital.in",
+          "company": "Your Company",
+          "domain": "kailasacapital.in",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 1,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 66
+        },
+        {
+          "id": "rec_1790567192819_uooa",
+          "name": "Hiring Manager",
+          "email": "mitisha.kulshrestha@durapidtech.com",
+          "company": "Your Company",
+          "domain": "durapidtech.com",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "Technical Recruiting",
+          "contact_count": 1,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 66
+        }
+      ],
+      "draft_email": {
+        "to": "lead_1791352247635@uncontactedcorp.io",
+        "company": "SumUp",
+        "subject": "Application for Senior Backend Engineer (Golang) - Business Account \u2014 MILIN CHAWARE (SumUp)",
+        "plain_body": "Hi Hiring Team,\n\nI am reaching out regarding Senior Backend Engineer (Golang) - Business Account opportunities at SumUp. With 4+ years of production experience across Python, Django, FastAPI, DRF, Flask, REST API, I have built and scaled high-throughput backend systems and AI-powered automation workflows.\n\nI have attached my resume (Milin_Chaware_Resume.pdf) and would welcome a brief conversation.\n\nBest regards,\nMILIN CHAWARE\n+91 7620369988 | Milinchaware@gmail.com",
+        "recommended_resume": "Milin_Chaware_Resume.pdf"
+      }
+    },
+    "created_at": "2026-12-04T08:05:31.215624+00:00"
+  },
+  {
+    "workflow_run_id": "wf_e1fc7b28",
+    "role_track": "python_developer",
+    "resume_filename": "Milin_Chaware_Resume.pdf",
+    "min_match_score": 60,
+    "status": "PAUSED_AWAITING_APPROVAL",
+    "node_states": [
+      {
+        "node_id": "JOB_DISCOVERY",
+        "status": "completed",
+        "detail": "Ranked 5 jobs from database",
+        "latency_ms": 101.1,
+        "timestamp": "2026-12-04T08:05:26.539400+00:00"
+      },
+      {
+        "node_id": "RESUME_MATCHING",
+        "status": "completed",
+        "detail": "Match 71% for Senior Backend Engineer (Golang) - Business Account (threshold >= 60%)",
+        "latency_ms": 1246.0,
+        "timestamp": "2026-12-04T08:05:27.785524+00:00"
+      },
+      {
+        "node_id": "RECRUITER_DISCOVERY",
+        "status": "completed",
+        "detail": "Prioritized 5 verified recruiter leads",
+        "latency_ms": 262.5,
+        "timestamp": "2026-12-04T08:05:28.048031+00:00"
+      },
+      {
+        "node_id": "EMAIL_GENERATION",
+        "status": "completed",
+        "detail": "Generated editable draft for SumUp",
+        "latency_ms": 555.7,
+        "timestamp": "2026-12-04T08:05:28.603837+00:00"
+      },
+      {
+        "node_id": "USER_APPROVAL",
+        "status": "awaiting_approval",
+        "detail": "Paused cleanly: requires explicit user authorization before staging/sending",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T08:05:28.603925+00:00"
+      },
+      {
+        "node_id": "OUTREACH_CAMPAIGN",
+        "status": "pending",
+        "detail": "Waiting for User Approval",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T08:05:28.603936+00:00"
+      },
+      {
+        "node_id": "FOLLOWUP_TRACKING",
+        "status": "pending",
+        "detail": "Scheduled after outreach dispatch",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T08:05:28.603943+00:00"
+      }
+    ],
+    "artifacts": {
+      "top_jobs": [
+        {
+          "id": "live_047d6b48ee60",
+          "job_title": "Senior Backend Engineer (Golang) - Business Account",
+          "company": "SumUp",
+          "location": "Berlin, Germany",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 88,
+          "rank_score": 153,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "In the Global Manage My Money Tribe, we are building the infrastructure and core services needed to provide our merchants with a business account that empowers them to be successfu",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/sumup/senior-backend-engineer-golang-business-account-berlin-164496",
+          "skills": [
+            "aws",
+            "microservices",
+            "postgresql"
+          ]
+        },
+        {
+          "id": "live_9fbbcee25457",
+          "job_title": "Tech Lead Full-Stack Rails Engineer",
+          "company": "Mitre Media",
+          "location": "USA, Canada, USA timezones",
+          "experience_required": "2-5 years",
+          "salary": "$170k - $200k",
+          "match_score": 74,
+          "rank_score": 139,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "About Mitre Media Mitre Media is redefining FinTech with AI-driven tools that empower millions of investors. Our portfolio, including Dividend.com and MutualFunds.com, leverages LL",
+          "application_status": "MATCHED",
+          "job_url": "https://remotive.com/remote-jobs/software-development/tech-lead-full-stack-rails-engineer-2069746",
+          "skills": [
+            "CSS",
+            "api",
+            "docker",
+            "elasticsearch",
+            "fullstack",
+            "html",
+            "javascript",
+            "kubernetes"
+          ]
+        },
+        {
+          "id": "live_f301068ad373",
+          "job_title": "Senior Data Analyst - Operations (m/f/x)",
+          "company": "FINN",
+          "location": "Germany",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 85,
+          "rank_score": 135,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "Your Role As Data Analyst in Operations at FINN, you will be at the heart of driving our business operations through data-driven insights. By leveraging advanced analytics tools an",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/finn/senior-data-analyst-operations-germany-346315",
+          "skills": [
+            "Tech",
+            "python",
+            "sql"
+          ]
+        },
+        {
+          "id": "live_2d79ac559f6d",
+          "job_title": "Data Engineer (Senior /Staff level)",
+          "company": "Joko",
+          "location": "Remote",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 88,
+          "rank_score": 133,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "At Joko, our mission is to help consumers save time and money when shopping online or in-store. Founded in Paris, Joko is a tech company and certified B Corp with over 130 talents ",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/joko/remote-data-engineer-senior-staff-level-226028",
+          "skills": [
+            "Data & Operations",
+            "aws"
+          ]
+        },
+        {
+          "id": "live_c3124ea3d131",
+          "job_title": "Senior Backend & Platform Engineer (all genders)",
+          "company": "Lio",
+          "location": "Munich Office",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 71,
+          "rank_score": 131,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "Build the technical foundation behind enterprise AI. At Lio, we're building the AI workforce for procurement. As a Senior Backend & Platform Engineer, you'll work directly with our",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/lio/senior-backend-platform-engineer-all-genders-munich-488643",
+          "skills": [
+            "Engineering",
+            "python"
+          ]
+        }
+      ],
+      "match_result": {
+        "job_title": "Senior Backend Engineer (Golang) - Business Account",
+        "company": "SumUp",
+        "overall_match_score": 71,
+        "missing_skills": [
+          "kubernetes"
+        ]
+      },
+      "top_recruiters": [
+        {
+          "id": "rec_1791352247638_kpwf",
+          "name": "Test Lead",
+          "email": "lead_1791352247635@uncontactedcorp.io",
+          "company": "Uncontacted Corp",
+          "domain": "uncontactedcorp.io",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 0,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 78
+        },
+        {
+          "id": "rec_1791352329563_41o1",
+          "name": "Test Lead",
+          "email": "lead_1791352329558@uncontactedcorp.io",
+          "company": "Uncontacted Corp",
+          "domain": "uncontactedcorp.io",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 0,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 78
+        },
+        {
+          "id": "rec_1790567140219_ejyf",
+          "name": "Hiring Manager",
+          "email": "careers@kailasacapital.in",
+          "company": "Your Company",
+          "domain": "kailasacapital.in",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 1,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 66
+        },
+        {
+          "id": "rec_1790567192819_uooa",
+          "name": "Hiring Manager",
+          "email": "mitisha.kulshrestha@durapidtech.com",
+          "company": "Your Company",
+          "domain": "durapidtech.com",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "Technical Recruiting",
+          "contact_count": 1,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 66
+        }
+      ],
+      "draft_email": {
+        "to": "lead_1791352247635@uncontactedcorp.io",
+        "company": "SumUp",
+        "subject": "Application for Senior Backend Engineer (Golang) - Business Account \u2014 MILIN CHAWARE (SumUp)",
+        "plain_body": "Hi Hiring Team,\n\nI am reaching out regarding Senior Backend Engineer (Golang) - Business Account opportunities at SumUp. With 4+ years of production experience across Python, Django, FastAPI, DRF, Flask, REST API, I have built and scaled high-throughput backend systems and AI-powered automation workflows.\n\nI have attached my resume (Milin_Chaware_Resume.pdf) and would welcome a brief conversation.\n\nBest regards,\nMILIN CHAWARE\n+91 7620369988 | Milinchaware@gmail.com",
+        "recommended_resume": "Milin_Chaware_Resume.pdf"
+      }
+    },
+    "created_at": "2026-12-04T08:05:28.603956+00:00"
+  },
+  {
+    "workflow_run_id": "wf_77fbbcdc",
+    "role_track": "python_developer",
+    "resume_filename": "Milin_Chaware_Resume.pdf",
+    "min_match_score": 60,
+    "status": "PAUSED_AWAITING_APPROVAL",
+    "node_states": [
+      {
+        "node_id": "JOB_DISCOVERY",
+        "status": "completed",
+        "detail": "Ranked 5 jobs from database",
+        "latency_ms": 146.2,
+        "timestamp": "2026-12-04T07:30:36.429973+00:00"
+      },
+      {
+        "node_id": "JD_ANALYSIS",
+        "status": "completed",
+        "detail": "Analyzed target role python_developer & SumUp requirements",
+        "latency_ms": 1636.6,
+        "timestamp": "2026-12-04T07:30:38.066715+00:00"
+      },
+      {
+        "node_id": "RESUME_MATCHING",
+        "status": "completed",
+        "detail": "Match 71% for Senior Backend Engineer (Golang) - Business Account (threshold >= 60%)",
+        "latency_ms": 2560.9,
+        "timestamp": "2026-12-04T07:30:40.627638+00:00"
+      },
+      {
+        "node_id": "RECRUITER_DISCOVERY",
+        "status": "completed",
+        "detail": "Prioritized 5 verified recruiter leads",
+        "latency_ms": 98.0,
+        "timestamp": "2026-12-04T07:30:40.725748+00:00"
+      },
+      {
+        "node_id": "EMAIL_GENERATION",
+        "status": "completed",
+        "detail": "Generated editable draft for SumUp",
+        "latency_ms": 976.2,
+        "timestamp": "2026-12-04T07:30:41.702050+00:00"
+      },
+      {
+        "node_id": "USER_APPROVAL",
+        "status": "awaiting_approval",
+        "detail": "Paused cleanly: requires explicit user authorization before staging/sending",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T07:30:41.702073+00:00"
+      },
+      {
+        "node_id": "OUTREACH_CAMPAIGN",
+        "status": "pending",
+        "detail": "Waiting for User Approval",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T07:30:41.702079+00:00"
+      },
+      {
+        "node_id": "FOLLOWUP_TRACKING",
+        "status": "pending",
+        "detail": "Scheduled after outreach dispatch",
+        "latency_ms": 0.0,
+        "timestamp": "2026-12-04T07:30:41.702085+00:00"
+      }
+    ],
+    "artifacts": {
+      "top_jobs": [
+        {
+          "id": "live_047d6b48ee60",
+          "job_title": "Senior Backend Engineer (Golang) - Business Account",
+          "company": "SumUp",
+          "location": "Berlin, Germany",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 88,
+          "rank_score": 153,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "In the Global Manage My Money Tribe, we are building the infrastructure and core services needed to provide our merchants with a business account that empowers them to be successfu",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/sumup/senior-backend-engineer-golang-business-account-berlin-164496",
+          "skills": [
+            "aws",
+            "microservices",
+            "postgresql"
+          ]
+        },
+        {
+          "id": "live_9fbbcee25457",
+          "job_title": "Tech Lead Full-Stack Rails Engineer",
+          "company": "Mitre Media",
+          "location": "USA, Canada, USA timezones",
+          "experience_required": "2-5 years",
+          "salary": "$170k - $200k",
+          "match_score": 74,
+          "rank_score": 139,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "About Mitre Media Mitre Media is redefining FinTech with AI-driven tools that empower millions of investors. Our portfolio, including Dividend.com and MutualFunds.com, leverages LL",
+          "application_status": "MATCHED",
+          "job_url": "https://remotive.com/remote-jobs/software-development/tech-lead-full-stack-rails-engineer-2069746",
+          "skills": [
+            "CSS",
+            "api",
+            "docker",
+            "elasticsearch",
+            "fullstack",
+            "html",
+            "javascript",
+            "kubernetes"
+          ]
+        },
+        {
+          "id": "live_f301068ad373",
+          "job_title": "Senior Data Analyst - Operations (m/f/x)",
+          "company": "FINN",
+          "location": "Germany",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 85,
+          "rank_score": 135,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "Your Role As Data Analyst in Operations at FINN, you will be at the heart of driving our business operations through data-driven insights. By leveraging advanced analytics tools an",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/finn/senior-data-analyst-operations-germany-346315",
+          "skills": [
+            "Tech",
+            "python",
+            "sql"
+          ]
+        },
+        {
+          "id": "live_2d79ac559f6d",
+          "job_title": "Data Engineer (Senior /Staff level)",
+          "company": "Joko",
+          "location": "Remote",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 88,
+          "rank_score": 133,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "At Joko, our mission is to help consumers save time and money when shopping online or in-store. Founded in Paris, Joko is a tech company and certified B Corp with over 130 talents ",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/joko/remote-data-engineer-senior-staff-level-226028",
+          "skills": [
+            "Data & Operations",
+            "aws"
+          ]
+        },
+        {
+          "id": "live_c3124ea3d131",
+          "job_title": "Senior Backend & Platform Engineer (all genders)",
+          "company": "Lio",
+          "location": "Munich Office",
+          "experience_required": "2-5 years",
+          "salary": "Competitive",
+          "match_score": 71,
+          "rank_score": 131,
+          "has_description": true,
+          "has_link": true,
+          "description_preview": "Build the technical foundation behind enterprise AI. At Lio, we're building the AI workforce for procurement. As a Senior Backend & Platform Engineer, you'll work directly with our",
+          "application_status": "MATCHED",
+          "job_url": "https://www.arbeitnow.com/jobs/companies/lio/senior-backend-platform-engineer-all-genders-munich-488643",
+          "skills": [
+            "Engineering",
+            "python"
+          ]
+        }
+      ],
+      "resume_score": 78,
+      "match_result": {
+        "job_title": "Senior Backend Engineer (Golang) - Business Account",
+        "company": "SumUp",
+        "overall_match_score": 71,
+        "missing_skills": [
+          "kubernetes"
+        ]
+      },
+      "top_recruiters": [
+        {
+          "id": "rec_1791352247638_kpwf",
+          "name": "Test Lead",
+          "email": "lead_1791352247635@uncontactedcorp.io",
+          "company": "Uncontacted Corp",
+          "domain": "uncontactedcorp.io",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 0,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 78
+        },
+        {
+          "id": "rec_1791352329563_41o1",
+          "name": "Test Lead",
+          "email": "lead_1791352329558@uncontactedcorp.io",
+          "company": "Uncontacted Corp",
+          "domain": "uncontactedcorp.io",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 0,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 78
+        },
+        {
+          "id": "rec_1790567140219_ejyf",
+          "name": "Hiring Manager",
+          "email": "careers@kailasacapital.in",
+          "company": "Your Company",
+          "domain": "kailasacapital.in",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "AI / Data Engineering",
+          "contact_count": 1,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 66
+        },
+        {
+          "id": "rec_1790567192819_uooa",
+          "name": "Hiring Manager",
+          "email": "mitisha.kulshrestha@durapidtech.com",
+          "company": "Your Company",
+          "domain": "durapidtech.com",
+          "designation": "Recruiter / Talent Acquisition",
+          "category": "Technical Recruiting",
+          "contact_count": 1,
+          "reply_status": "NO_REPLY",
+          "verified_status": "PENDING",
+          "priority_score": 66
+        }
+      ],
+      "draft_email": {
+        "to": "lead_1791352247635@uncontactedcorp.io",
+        "company": "SumUp",
+        "subject": "Application for Senior Backend Engineer (Golang) - Business Account \u2014 MILIN CHAWARE (SumUp)",
+        "plain_body": "Hi Hiring Team,\n\nI am reaching out regarding Senior Backend Engineer (Golang) - Business Account opportunities at SumUp. With 4+ years of production experience across Python, Django, FastAPI, DRF, Flask, REST API, I have built and scaled high-throughput backend systems and AI-powered automation workflows.\n\nI have attached my resume (Milin_Chaware_Resume.pdf) and would welcome a brief conversation.\n\nBest regards,\nMILIN CHAWARE\n+91 7620369988 | Milinchaware@gmail.com",
+        "recommended_resume": "Milin_Chaware_Resume.pdf"
+      }
+    },
+    "created_at": "2026-12-04T07:30:41.702089+00:00"
+  }
+]

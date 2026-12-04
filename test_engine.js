@@ -7,6 +7,23 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 
+const _engineBackupFiles = ["recruiters.json", "suppression_list.json", "jobs.json", "activity_log.json", "candidate_profile.json"];
+const _engineBackups = {};
+for (const f of _engineBackupFiles) {
+  _engineBackups[f] = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : null;
+}
+function restoreEngineBackups() {
+  for (const f of _engineBackupFiles) {
+    try {
+      if (_engineBackups[f] === null) {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } else {
+        fs.writeFileSync(f, _engineBackups[f], "utf8");
+      }
+    } catch (_) {}
+  }
+}
+
 const { atomicWriteJsonSync, safeReadJsonSync } = require("./engine/storage");
 const { isSuppressed, addSuppression, removeSuppression } = require("./engine/suppression");
 const { createJobRecord, findDuplicateJob, generateJobHash } = require("./engine/jobModel");
@@ -210,10 +227,12 @@ lead1@startup.io,Startup IO,Python Developer,Remote`; // intentional duplicate l
   console.log("  ✅ Central safety pipeline & concurrency send lock verified");
   passed++;
 
+  restoreEngineBackups();
   console.log(`\n🎉 ALL ${passed}/10 ENGINE TESTS PASSED PERFECTLY!\n`);
 }
 
 runTests().catch(err => {
+  restoreEngineBackups();
   console.error("❌ Test failed:", err);
   process.exit(1);
 });

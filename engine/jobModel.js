@@ -14,16 +14,39 @@ const { safeReadJsonSync, atomicWriteJsonSync, withFileLock } = require("./stora
 
 const JOBS_FILE = path.resolve("./jobs.json");
 
+const CRM_PIPELINE_STAGES = [
+  "SAVED",
+  "APPLIED",
+  "ASSESSMENT",
+  "HR_INTERVIEW",
+  "TECHNICAL_INTERVIEW",
+  "MANAGER_ROUND",
+  "FINAL_ROUND",
+  "OFFER",
+  "REJECTED",
+  "SELECTED",
+  "WITHDRAWN",
+];
+
 const APPLICATION_STATUSES = [
   "NEW",
   "MATCHED",
   "REVIEW",
   "READY_TO_CONTACT",
   "CONTACTED",
+  "SAVED",
   "APPLIED",
+  "ASSESSMENT",
   "REPLIED",
   "INTERVIEW",
+  "HR_INTERVIEW",
+  "TECHNICAL_INTERVIEW",
+  "MANAGER_ROUND",
+  "FINAL_ROUND",
+  "OFFER",
   "REJECTED",
+  "SELECTED",
+  "WITHDRAWN",
   "CLOSED",
   "SKIPPED",
 ];
@@ -196,6 +219,7 @@ function findDuplicateJob(candidate, existingJobs) {
 
 module.exports = {
   APPLICATION_STATUSES,
+  CRM_PIPELINE_STAGES,
   normalizeUrl,
   generateJobHash,
   createJobRecord,

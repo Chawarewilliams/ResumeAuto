@@ -1,0 +1,170 @@
+{
+  "Milin_Chaware_Resume.pdf": {
+    "ok": true,
+    "filename": "Milin_Chaware_Resume.pdf",
+    "target_role": "python_developer",
+    "analyzed_at": "2026-12-04T08:05:29.323078+00:00",
+    "used_llm": false,
+    "llm_meta": {
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": 0.0
+      }
+    },
+    "analysis": {
+      "name": "PROFESSIONAL SUMMARY",
+      "email": "Milinchaware@gmail.com",
+      "phone": "7620369988",
+      "professional_summary": "MILIN CHAWARE Senior Python Backend Developer | Django & FastAPI Specialist Nagpur, India | 7620369988 | Milinchaware@gmail.com | LinkedIn",
+      "technical_skills": [
+        "python",
+        "django",
+        "fastapi",
+        "flask",
+        "drf",
+        "postgresql",
+        "mysql",
+        "redis",
+        "celery",
+        "docker",
+        "aws",
+        "react",
+        "git",
+        "ci/cd",
+        "microservices"
+      ],
+      "work_experience": [],
+      "projects": [],
+      "education": [],
+      "certifications": [],
+      "years_of_experience": 4.0,
+      "quality_score": 78,
+      "missing_skills": [
+        "pytest"
+      ],
+      "experience_analysis": "Extracted deterministically from resume text.",
+      "ats_recommendations": [
+        "Ensure measurable impact metrics (latency reduction %, throughput, SLA) are highlighted under recent roles.",
+        "Include explicit section headings (Experience, Technical Skills, Projects, Education)."
+      ],
+      "improved_summary": ""
+    },
+    "char_count": 4141
+  },
+  "Milin_Chaware_AI_Resume.pdf": {
+    "ok": true,
+    "filename": "Milin_Chaware_AI_Resume.pdf",
+    "target_role": "python_developer",
+    "analyzed_at": "2026-12-04T08:02:33.603279+00:00",
+    "used_llm": false,
+    "llm_meta": {
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": 0.0
+      }
+    },
+    "analysis": {
+      "name": "PROFESSIONAL SUMMARY",
+      "email": "Milinchaware@gmail.com",
+      "phone": "7620369988",
+      "professional_summary": "MILIN CHAWARE Senior Python Backend Developer | Django & FastAPI Specialist Nagpur, India | 7620369988 | Milinchaware@gmail.com | LinkedIn",
+      "technical_skills": [
+        "python",
+        "django",
+        "fastapi",
+        "flask",
+        "drf",
+        "postgresql",
+        "mysql",
+        "redis",
+        "celery",
+        "docker",
+        "aws",
+        "react",
+        "git",
+        "ci/cd",
+        "microservices"
+      ],
+      "work_experience": [],
+      "projects": [],
+      "education": [],
+      "certifications": [],
+      "years_of_experience": 4.0,
+      "quality_score": 78,
+      "missing_skills": [
+        "pytest"
+      ],
+      "experience_analysis": "Extracted deterministically from resume text.",
+      "ats_recommendations": [
+        "Ensure measurable impact metrics (latency reduction %, throughput, SLA) are highlighted under recent roles.",
+        "Include explicit section headings (Experience, Technical Skills, Projects, Education)."
+      ],
+      "improved_summary": ""
+    },
+    "char_count": 4141
+  },
+  "Milin_Chaware_4_Experience.pdf": {
+    "ok": true,
+    "filename": "Milin_Chaware_4_Experience.pdf",
+    "target_role": "python_developer",
+    "analyzed_at": "2026-12-04T06:44:40.971309+00:00",
+    "used_llm": false,
+    "llm_meta": {
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "usage": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": 0.0
+      }
+    },
+    "analysis": {
+      "name": "MILIN CHAWARE",
+      "email": "milinchaware@gmail.com",
+      "phone": "+919834699903",
+      "professional_summary": "Senior Python Backend Developer Nagpur, India | +919834699903 | milinchaware@gmail.com | LinkedIn PROFESSIONAL SUMMARY",
+      "technical_skills": [
+        "python",
+        "django",
+        "fastapi",
+        "flask",
+        "drf",
+        "postgresql",
+        "mysql",
+        "redis",
+        "celery",
+        "docker",
+        "aws",
+        "react",
+        "sql",
+        "git",
+        "ci/cd",
+        "microservices",
+        "rest api",
+        "linux"
+      ],
+      "work_experience": [],
+      "projects": [],
+      "education": [],
+      "certifications": [],
+      "years_of_experience": 4.0,
+      "quality_score": 84,
+      "missing_skills": [
+        "pytest"
+      ],
+      "experience_analysis": "Extracted deterministically from resume text.",
+      "ats_recommendations": [
+        "Ensure measurable impact metrics (latency reduction %, throughput, SLA) are highlighted under recent roles.",
+        "Include explicit section headings (Experience, Technical Skills, Projects, Education)."
+      ],
+      "improved_summary": ""
+    },
+    "char_count": 4024
+  }
+}
